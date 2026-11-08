@@ -165,6 +165,75 @@ func TestCreateActor(t *testing.T) {
 	assertAssignedMetadata(t, created.GetMetadata())
 }
 
+// Creating an actor with metadata.annotations preserves them across List,
+// Update (ignoring caller mutations or omission), and Delete.
+func TestActorAnnotationsLifecycle(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t)
+	as := h.CreateAtespace("team-a")
+	pool := h.CreateWorkerPool("pool1", nil)
+	h.AddWorker(pool, h.Node("a"))
+	tmpl := h.NewTemplate(as, pool)
+	templateRef := &ateapi.ObjectRef{Atespace: as, Name: tmpl.GetMetadata().GetName()}
+
+	annotations := map[string]string{"example.com/env": "dev"}
+	created, err := h.Control.CreateActor(t.Context(), &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+		Metadata:       &ateapi.ResourceMetadata{Atespace: as, Name: "actor-a", Annotations: annotations},
+		ActorTemplate:  templateRef,
+		WorkerSelector: &ateapi.Selector{MatchLabels: map[string]string{"tier": "free"}},
+	}})
+	if err != nil {
+		t.Fatalf("CreateActor: %v", err)
+	}
+	if diff := cmp.Diff(annotations, created.GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("CreateActor annotations (-want +got):\n%s", diff)
+	}
+
+	list, err := h.Control.ListActors(t.Context(), &ateapi.ListActorsRequest{Atespace: as})
+	if err != nil {
+		t.Fatalf("ListActors: %v", err)
+	}
+	if len(list.GetActors()) != 1 {
+		t.Fatalf("ListActors returned %d actors, want 1", len(list.GetActors()))
+	}
+	if diff := cmp.Diff(annotations, list.GetActors()[0].GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("ListActors annotations (-want +got):\n%s", diff)
+	}
+
+	created.WorkerSelector = &ateapi.Selector{MatchLabels: map[string]string{"tier": "paid"}}
+	created.Metadata.Annotations = map[string]string{"example.com/env": "prod"}
+	updated, err := h.Control.UpdateActor(t.Context(), &ateapi.UpdateActorRequest{Actor: created})
+	if err != nil {
+		t.Fatalf("UpdateActor: %v", err)
+	}
+	if diff := cmp.Diff(annotations, updated.GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("UpdateActor annotations (-want +got):\n%s", diff)
+	}
+
+	updated.Metadata.Annotations = nil
+	updated.WorkerSelector = &ateapi.Selector{MatchLabels: map[string]string{"tier": "enterprise"}}
+	updated, err = h.Control.UpdateActor(t.Context(), &ateapi.UpdateActorRequest{Actor: updated})
+	if err != nil {
+		t.Fatalf("UpdateActor (omitted annotations): %v", err)
+	}
+	if diff := cmp.Diff(annotations, updated.GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("UpdateActor (omitted annotations) (-want +got):\n%s", diff)
+	}
+
+	got := h.GetActor(harness.ActorRef(updated))
+	if diff := cmp.Diff(annotations, got.GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("GetActor annotations (-want +got):\n%s", diff)
+	}
+
+	deleted, err := h.Control.DeleteActor(t.Context(), &ateapi.DeleteActorRequest{Actor: harness.ActorRef(updated)})
+	if err != nil {
+		t.Fatalf("DeleteActor: %v", err)
+	}
+	if diff := cmp.Diff(annotations, deleted.GetMetadata().GetAnnotations()); diff != "" {
+		t.Errorf("DeleteActor annotations (-want +got):\n%s", diff)
+	}
+}
+
 // Creating an actor with the name of an existing one fails with
 // ALREADY_EXISTS.
 func TestCreateActor_AlreadyExists(t *testing.T) {
