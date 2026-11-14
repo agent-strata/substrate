@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
+	"go.ate.dev/substrate/cmd/ateapi/internal/lifecyclehook"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workerservice"
@@ -95,6 +96,7 @@ type Config struct {
 	TemplateResyncInterval      time.Duration
 	IncludeErrorDebugInfo       bool
 	PreviewGates                *preview.Gates
+	LifecycleHooks              lifecyclehook.Hooks
 
 	Meter metric.Meter
 }
@@ -169,6 +171,9 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
 	)
+	if cfg.LifecycleHooks != nil {
+		controlSrv.SetLifecycleHooks(cfg.LifecycleHooks)
+	}
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
 	if err != nil {
