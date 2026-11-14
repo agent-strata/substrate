@@ -41,6 +41,7 @@ import (
 	objectstorev1 "go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
+	"go.ate.dev/substrate/cmd/ateapi/internal/lifecyclehook"
 	"go.ate.dev/substrate/cmd/ateapi/internal/server"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
 	"go.ate.dev/substrate/internal/installdefaults"
@@ -75,7 +76,8 @@ type Harness struct {
 	Volumes *Volumes
 
 	// preview makes the harness's Control clients opt in to preview features.
-	preview bool
+	preview        bool
+	lifecycleHooks lifecyclehook.Hooks
 
 	t        *testing.T
 	ctx      context.Context
@@ -99,6 +101,11 @@ type Option func(*Harness)
 // a template with an external volume.
 func WithPreviewClient() Option {
 	return func(h *Harness) { h.preview = true }
+}
+
+// WithLifecycleHooks attaches a lifecycle hook dispatcher to ate-api.
+func WithLifecycleHooks(hooks lifecyclehook.Hooks) Option {
+	return func(h *Harness) { h.lifecycleHooks = hooks }
 }
 
 // New starts an empty ate-api for t, built as ate-api's main builds it, with
@@ -197,8 +204,9 @@ func New(t *testing.T, opts ...Option) *Harness {
 		// TODO: Start ate-api with no gates, as ate-api-server does, and let
 		// each test enable the ones it needs when it creates the harness, such
 		// as New(t, WithPreviewServer(preview.GateExternalVolumes)).
-		PreviewGates: preview.NewForTest(t, preview.All),
-		Meter:        noop.NewMeterProvider().Meter("ateapi"),
+		PreviewGates:   preview.NewForTest(t, preview.All),
+		LifecycleHooks: h.lifecycleHooks,
+		Meter:          noop.NewMeterProvider().Meter("ateapi"),
 	})
 	if err != nil {
 		t.Fatalf("building ate-api: %v", err)
