@@ -611,6 +611,15 @@ message EgressGateway {
   // +k8s:maxLength=261 # a bracketed or 253-character host, ':' and a 5-digit port
   // +k8s:customValidation # host:port shape
   string address = 1;
+
+  // workload_delegation_token is an optional delegation token sent by atunnel
+  // in the "workload-delegation-token" header on outbound HTTP CONNECT requests.
+  // TODO: Read from a dedicated field on ActorRecord instead of annotations.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=4096
+  // +k8s:customValidation # no CR, LF, or NUL characters
+  string workload_delegation_token = 2 [ debug_redact = true ];
 }
 
 // WorkloadSpec parallels Pod, but with far fewer configurable fields.

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -743,7 +744,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 	if err != nil {
 		return tele, 0, err
 	}
-	egressGateway := w.egressGateway()
+	egressGateway := w.egressGateway(actor)
 
 	// The actor's declared limits ride the RPC down to the sandbox so it is sized
 	// to the actor (replacing the worker-pod downward-API approach).
@@ -851,11 +852,17 @@ func logRuntimeFallback(ctx context.Context, actorRef resources.ActorRef, assign
 		slog.Any("assigned_runtime", assignment.GetSandboxRuntime()))
 }
 
-func (w *ActorWorkflow) egressGateway() *ateletpb.EgressGateway {
+// TODO: Read from a dedicated field on ActorRecord instead of annotations.
+const biscuitAnnotationKey = "identity.agentplatform.io/biscuit"
+
+func (w *ActorWorkflow) egressGateway(actor *ateapi.Actor) *ateletpb.EgressGateway {
 	if w.egressGatewayAddress == "" {
 		return nil
 	}
-	return &ateletpb.EgressGateway{Address: w.egressGatewayAddress}
+	return &ateletpb.EgressGateway{
+		Address:                 w.egressGatewayAddress,
+		WorkloadDelegationToken: strings.TrimSpace(actor.GetMetadata().GetAnnotations()[biscuitAnnotationKey]),
+	}
 }
 
 // finalizeRunning re-reads the actor for a fresh version and commits RUNNING,

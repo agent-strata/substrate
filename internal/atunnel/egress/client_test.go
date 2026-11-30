@@ -727,6 +727,24 @@ func dialFixedAddress(address string) dialFunc {
 
 func newTestClient(t *testing.T, ca *testCA, opts ...clientOption) *Client {
 	t.Helper()
+	return newTestClientWithConfig(t, ca, nil, opts...)
+}
+
+func newTestClientWithConfig(t *testing.T, ca *testCA, mutate func(*ClientConfig), opts ...clientOption) *Client {
+	t.Helper()
+	cfg := newTestClientConfig(t, ca)
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	client, err := NewClient(cfg, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func newTestClientConfig(t *testing.T, ca *testCA) ClientConfig {
+	t.Helper()
 	dir := t.TempDir()
 	trustPath := filepath.Join(dir, "trust.pem")
 	certificate := ca.issue(t,
@@ -736,16 +754,12 @@ func newTestClient(t *testing.T, ca *testCA, opts ...clientOption) *Client {
 	if err := os.WriteFile(trustPath, ca.certPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	client, err := NewClient(ClientConfig{
+	return ClientConfig{
 		GatewayAddress:       "127.0.0.1:1",
 		ServerName:           "egress.test",
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &certificate, nil },
 		TrustBundlePath:      trustPath,
-	}, opts...)
-	if err != nil {
-		t.Fatal(err)
 	}
-	return client
 }
 
 func serveTestConnectGateway(t *testing.T, ca *testCA, handle func(net.Conn, *http.Request)) string {
@@ -1069,5 +1083,87 @@ func TestH2StreamConnWriteToHonorsReadDeadline(t *testing.T) {
 	}
 	if got.String() != "delayed" {
 		t.Errorf("got %q, want delayed", got.String())
+	}
+}
+
+func TestClientDialContextWorkloadDelegationToken(t *testing.T) {
+	tests := []struct {
+		name  string
+		h2    bool
+		token string
+		want  string
+	}{
+		{name: "h1 with token", token: "  biscuit-tok  ", want: "biscuit-tok"},
+		{name: "h1 empty token", token: "", want: ""},
+		{name: "h2 with token", h2: true, token: "  biscuit-tok  ", want: "biscuit-tok"},
+		{name: "h2 empty token", h2: true, token: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			reqCh := make(chan *http.Request, 1)
+			var gatewayAddr string
+			if tt.h2 {
+				gatewayAddr, _ = serveTestH2ConnectGateway(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqCh <- r
+					w.WriteHeader(http.StatusOK)
+					_ = http.NewResponseController(w).Flush()
+					_, _ = io.Copy(io.Discard, r.Body)
+				}))
+			} else {
+				gatewayAddr = serveTestConnectGateway(t, ca, func(conn net.Conn, req *http.Request) {
+					reqCh <- req
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				})
+			}
+
+			client := newTestClientWithConfig(t, ca, func(cfg *ClientConfig) {
+				cfg.WorkloadDelegationToken = tt.token
+			}, withDialer(dialFixedAddress(gatewayAddr)))
+			defer client.Close()
+
+			conn, err := client.DialContext(context.Background(), "192.0.2.10:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			gotReq := receiveWithin(t, reqCh, "CONNECT request")
+			gotValues, present := gotReq.Header[http.CanonicalHeaderKey(HeaderWorkloadDelegationToken)]
+			if tt.want == "" {
+				if present {
+					t.Errorf("header %s = %v, want omitted", HeaderWorkloadDelegationToken, gotValues)
+				}
+				return
+			}
+			if got := gotReq.Header.Get(HeaderWorkloadDelegationToken); got != tt.want {
+				t.Errorf("header %s = %q, want %q", HeaderWorkloadDelegationToken, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewClientRejectsInvalidWorkloadDelegationToken(t *testing.T) {
+	ca := newTestCA(t)
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "carriage return", token: "secret-tok\rinjected"},
+		{name: "line feed", token: "secret-tok\ninjected"},
+		{name: "nul byte", token: "secret-tok\x00injected"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := newTestClientConfig(t, ca)
+			cfg.WorkloadDelegationToken = tt.token
+			_, err := NewClient(cfg)
+			if err == nil {
+				t.Fatalf("NewClient accepted token with %s", tt.name)
+			}
+			if strings.Contains(err.Error(), "secret-tok") {
+				t.Errorf("NewClient error leaked token: %v", err)
+			}
+		})
 	}
 }

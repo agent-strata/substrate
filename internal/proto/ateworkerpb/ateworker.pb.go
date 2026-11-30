@@ -623,9 +623,17 @@ type EgressGateway struct {
 	// +k8s:required
 	// +k8s:maxLength=261 # a bracketed or 253-character host, ':' and a 5-digit port
 	// +k8s:customValidation # host:port shape
-	Address       string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Address string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	// workload_delegation_token is an optional delegation token sent by atunnel
+	// in the "workload-delegation-token" header on outbound HTTP CONNECT requests.
+	// TODO: Read from a dedicated field on ActorRecord instead of annotations.
+	//
+	// +k8s:optional
+	// +k8s:maxLength=4096
+	// +k8s:customValidation # no CR, LF, or NUL characters
+	WorkloadDelegationToken string `protobuf:"bytes,2,opt,name=workload_delegation_token,json=workloadDelegationToken,proto3" json:"workload_delegation_token,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *EgressGateway) Reset() {
@@ -661,6 +669,13 @@ func (*EgressGateway) Descriptor() ([]byte, []int) {
 func (x *EgressGateway) GetAddress() string {
 	if x != nil {
 		return x.Address
+	}
+	return ""
+}
+
+func (x *EgressGateway) GetWorkloadDelegationToken() string {
+	if x != nil {
+		return x.WorkloadDelegationToken
 	}
 	return ""
 }
@@ -2173,9 +2188,10 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x16RuntimeAssetPathsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
-	"\x0f_egress_gateway\")\n" +
+	"\x0f_egress_gateway\"j\n" +
 	"\rEgressGateway\x12\x18\n" +
-	"\aaddress\x18\x01 \x01(\tR\aaddress\"D\n" +
+	"\aaddress\x18\x01 \x01(\tR\aaddress\x12?\n" +
+	"\x19workload_delegation_token\x18\x02 \x01(\tB\x03\x80\x01\x01R\x17workloadDelegationToken\"D\n" +
 	"\fWorkloadSpec\x124\n" +
 	"\n" +
 	"containers\x18\x01 \x03(\v2\x14.ateworker.ContainerR\n" +

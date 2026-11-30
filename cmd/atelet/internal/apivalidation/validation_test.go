@@ -348,6 +348,32 @@ func TestValidateRunRequest(t *testing.T) {
 			field.Invalid(field.NewPath("egress_gateway", "address"), nil, ""),
 		},
 	}, {
+		name: "egress gateway with workload delegation token",
+		obj: valid(func(r *ateletpb.RunRequest) {
+			r.EgressGateway = &ateletpb.EgressGateway{
+				Address:                 "atenet-egress.ate-system.svc:443",
+				WorkloadDelegationToken: "EpkECq4D_valid-token",
+			}
+		}),
+	}, {
+		name: "egress gateway workload delegation token rejects control chars",
+		obj: valid(func(r *ateletpb.RunRequest) {
+			r.EgressGateway = &ateletpb.EgressGateway{
+				Address:                 "atenet-egress.ate-system.svc:443",
+				WorkloadDelegationToken: "bad\r\ntoken",
+			}
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("egress_gateway", "workload_delegation_token"), nil, "")},
+	}, {
+		name: "egress gateway workload delegation token too long",
+		obj: valid(func(r *ateletpb.RunRequest) {
+			r.EgressGateway = &ateletpb.EgressGateway{
+				Address:                 "atenet-egress.ate-system.svc:443",
+				WorkloadDelegationToken: strings.Repeat("a", 4097),
+			}
+		}),
+		want: field.ErrorList{field.TooLong(field.NewPath("egress_gateway", "workload_delegation_token"), nil, 4096).WithOrigin("maxLength")},
+	}, {
 		name: "negative cpu_millicores",
 		obj: valid(func(r *ateletpb.RunRequest) {
 			r.Resources = &ateletpb.ResourceRequirements{Limits: &ateletpb.Resources{CpuMillicores: -1}}

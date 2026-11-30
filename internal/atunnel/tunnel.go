@@ -259,11 +259,12 @@ func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribu
 		return nil, fmt.Errorf("while obtaining actor certificate: %w", err)
 	}
 	gatewayClient, err := egress.NewClient(egress.ClientConfig{
-		GatewayAddress:       gateway.GetAddress(),
-		ServerName:           serverName,
-		GetClientCertificate: certificateSource.GetClientCertificate,
-		TrustBundlePath:      t.cfg.EgressTrustBundle,
-		DialControl:          linuxsys.TCPNotSentLowatControl(tcpNotSentLowat),
+		GatewayAddress:          gateway.GetAddress(),
+		ServerName:              serverName,
+		GetClientCertificate:    certificateSource.GetClientCertificate,
+		TrustBundlePath:         t.cfg.EgressTrustBundle,
+		DialControl:             linuxsys.TCPNotSentLowatControl(tcpNotSentLowat),
+		WorkloadDelegationToken: gateway.GetWorkloadDelegationToken(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("while configuring actor egress client: %w", err)
