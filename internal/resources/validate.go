@@ -598,3 +598,15 @@ func ValidateHostPort(fldPath *field.Path, value string) field.ErrorList {
 	}
 	return errs
 }
+
+// ValidateWorkloadDelegationToken rejects CR, LF, and NUL bytes so the token
+// cannot inject headers on outbound HTTP CONNECT requests.
+func ValidateWorkloadDelegationToken(fldPath *field.Path, value string) field.ErrorList {
+	if value == "" {
+		return nil
+	}
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return field.ErrorList{field.Invalid(fldPath, "<redacted>", "must not contain CR, LF, or NUL characters")}
+	}
+	return nil
+}

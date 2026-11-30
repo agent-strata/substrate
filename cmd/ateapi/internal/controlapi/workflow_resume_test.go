@@ -3563,3 +3563,40 @@ func TestAssignWorkerAttempt_RefusesChangedOverhead(t *testing.T) {
 		t.Fatalf("assignWorkerAttempt() with an unchanged overhead = %v", err)
 	}
 }
+
+func TestActorWorkflowEgressGateway(t *testing.T) {
+	tests := []struct {
+		name        string
+		addr        string
+		annotations map[string]string
+		want        *ateletpb.EgressGateway
+	}{
+		{
+			name:        "unset address returns nil",
+			annotations: map[string]string{biscuitAnnotationKey: "tok"},
+		},
+		{
+			name: "actor without biscuit leaves token empty",
+			addr: "atenet-egress.ate-system.svc:443",
+			want: &ateletpb.EgressGateway{Address: "atenet-egress.ate-system.svc:443"},
+		},
+		{
+			name:        "actor with biscuit trims and forwards token",
+			addr:        "atenet-egress.ate-system.svc:443",
+			annotations: map[string]string{biscuitAnnotationKey: "  biscuit-v1  "},
+			want: &ateletpb.EgressGateway{
+				Address:                 "atenet-egress.ate-system.svc:443",
+				WorkloadDelegationToken: "biscuit-v1",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &ActorWorkflow{egressGatewayAddress: tc.addr}
+			actor := &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Annotations: tc.annotations}}
+			if got := w.egressGateway(actor); !proto.Equal(got, tc.want) {
+				t.Errorf("egressGateway() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

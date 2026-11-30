@@ -921,8 +921,14 @@ func TestToWorkerEgressGateway(t *testing.T) {
 	if got := toWorkerEgressGateway(nil); got != nil {
 		t.Fatalf("toWorkerEgressGateway(nil) = %v, want nil", got)
 	}
-	want := &ateworkerpb.EgressGateway{Address: "egress.example:443"}
-	got := toWorkerEgressGateway(&ateletpb.EgressGateway{Address: want.Address})
+	want := &ateworkerpb.EgressGateway{
+		Address:                 "egress.example:443",
+		WorkloadDelegationToken: "biscuit-token",
+	}
+	got := toWorkerEgressGateway(&ateletpb.EgressGateway{
+		Address:                 want.Address,
+		WorkloadDelegationToken: want.WorkloadDelegationToken,
+	})
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("toWorkerEgressGateway mismatch (-want +got):\n%s", diff)
 	}

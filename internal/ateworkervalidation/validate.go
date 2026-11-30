@@ -78,6 +78,10 @@ func ValidateCustom_EgressGateway_Address(_ context.Context, _ operation.Operati
 	return resources.ValidateHostPort(fldPath, *value)
 }
 
+func ValidateCustom_EgressGateway_WorkloadDelegationToken(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	return resources.ValidateWorkloadDelegationToken(fldPath, *value)
+}
+
 // ValidateCustom_VolumeMount_MountPath holds a mount path to the clean
 // absolute Unix path shape atelet already enforces, shared through
 // internal/resources.

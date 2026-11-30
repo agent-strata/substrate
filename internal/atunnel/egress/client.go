@@ -35,6 +35,10 @@ import (
 	"time"
 )
 
+// HeaderWorkloadDelegationToken is the HTTP CONNECT header carrying an
+// actor's workload delegation token.
+const HeaderWorkloadDelegationToken = "workload-delegation-token"
+
 // TODO(liorlieberman): support/use CONNECT on Ingress as well.
 // ClientConfig configures an egress CONNECT client.
 type ClientConfig struct {
@@ -44,7 +48,8 @@ type ClientConfig struct {
 	TrustBundlePath      string
 	// DialControl, when set, runs on each gateway socket before it connects,
 	// as net.Dialer.Control does.
-	DialControl func(network, address string, c syscall.RawConn) error
+	DialControl             func(network, address string, c syscall.RawConn) error
+	WorkloadDelegationToken string
 }
 
 // dialFunc dials a network address. It matches net.Dialer.DialContext.
@@ -88,9 +93,10 @@ func withDialer(dial dialFunc) clientOption {
 
 // Client opens actor egress streams through an mTLS-authenticated gateway.
 type Client struct {
-	gatewayAddress string
-	tlsConfig      *tls.Config
-	dialContext    dialFunc
+	gatewayAddress          string
+	tlsConfig               *tls.Config
+	dialContext             dialFunc
+	workloadDelegationToken string
 
 	mu      sync.Mutex
 	closed  bool
@@ -115,6 +121,9 @@ func NewClient(cfg ClientConfig, opts ...clientOption) (*Client, error) {
 	if cfg.TrustBundlePath == "" {
 		return nil, fmt.Errorf("egress: trust bundle path is required")
 	}
+	if strings.ContainsAny(cfg.WorkloadDelegationToken, "\r\n\x00") {
+		return nil, fmt.Errorf("egress: workload delegation token must not contain CR, LF, or NUL characters")
+	}
 	trustPEM, err := os.ReadFile(cfg.TrustBundlePath)
 	if err != nil {
 		return nil, fmt.Errorf("egress: reading trust bundle: %w", err)
@@ -125,8 +134,9 @@ func NewClient(cfg ClientConfig, opts ...clientOption) (*Client, error) {
 	}
 
 	client := &Client{
-		gatewayAddress: cfg.GatewayAddress,
-		dialContext:    (&net.Dialer{Control: cfg.DialControl}).DialContext,
+		gatewayAddress:          cfg.GatewayAddress,
+		dialContext:             (&net.Dialer{Control: cfg.DialControl}).DialContext,
+		workloadDelegationToken: strings.TrimSpace(cfg.WorkloadDelegationToken),
 		tlsConfig: &tls.Config{
 			MinVersion:           tls.VersionTLS12,
 			RootCAs:              rootCAs,
@@ -464,6 +474,10 @@ func (c *Client) connectH1(tlsConn *tls.Conn, destination string) (net.Conn, err
 		URL:    &url.URL{Host: destination},
 		Host:   destination,
 	}
+	if c.workloadDelegationToken != "" {
+		req.Header = make(http.Header)
+		req.Header.Set(HeaderWorkloadDelegationToken, c.workloadDelegationToken)
+	}
 	if err := req.Write(tlsConn); err != nil {
 		_ = tlsConn.Close()
 		return nil, connectExchangeError("writing CONNECT request", err)
@@ -505,6 +519,9 @@ func (c *Client) connectH2(ctx context.Context, h2Conn *h2ClientConn, wasVerifie
 		Body:          reqBody,
 		ContentLength: -1,
 	}).WithContext(traceCtx)
+	if c.workloadDelegationToken != "" {
+		req.Header.Set(HeaderWorkloadDelegationToken, c.workloadDelegationToken)
+	}
 
 	resp, err := h2Conn.cc.RoundTrip(req)
 	if !stopCancel() {
