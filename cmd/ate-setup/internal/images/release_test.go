@@ -65,6 +65,22 @@ func TestCheckReleaseTag(t *testing.T) {
 	}
 }
 
+func TestCheckImageTag(t *testing.T) {
+	for _, tag := range []string{"strata-20261211", "sha-39043554225a", "v1.2.3"} {
+		if err := CheckImageTag("ghcr.io/agent-strata/substrate", tag); err != nil {
+			t.Errorf("CheckImageTag(%q) = %v, want nil", tag, err)
+		}
+	}
+	for _, tag := range []string{"", "strata-20261211,latest", ".leading-dot", "-leading-dash", "has space", "strata-20261211@sha256:abc"} {
+		if err := CheckImageTag("ghcr.io/agent-strata/substrate", tag); err == nil {
+			t.Errorf("CheckImageTag(%q) = nil, want an error", tag)
+		}
+	}
+	if err := CheckImageTag("not a repo", "strata-20261211"); err == nil {
+		t.Error("CheckImageTag() with an invalid repository = nil, want an error")
+	}
+}
+
 // A tag that names an earlier push passes a platform check, so the digest is
 // compared too.
 func TestStaleTags(t *testing.T) {

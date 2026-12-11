@@ -158,6 +158,24 @@ type PublishReleaseOptions struct {
 	// Overwrite rebuilds and replaces images the registry already holds for
 	// the tag. Without it, a complete set is left alone.
 	Overwrite bool
+	// SourceURL sets the org.opencontainers.image.source label on pushed
+	// images. When empty, images.SourceURL is used.
+	SourceURL string
+	// AllowNonSemVerTag allows publishing non-SemVer image tags (such as
+	// fork tags), while still requiring a strictly valid OCI image tag.
+	AllowNonSemVerTag bool
+}
+
+func releaseImageLabels(sourceURL, revision, tag string) []string {
+	sourceURL = strings.TrimSpace(sourceURL)
+	if sourceURL == "" {
+		sourceURL = images.SourceURL
+	}
+	return []string{
+		images.SourceLabel + "=" + sourceURL,
+		images.RevisionLabel + "=" + revision,
+		images.VersionLabel + "=" + tag,
+	}
 }
 
 // releaseImageRefs returns the tagged reference of every image a release
@@ -190,8 +208,14 @@ func (e *Env) PublishReleaseImages(ctx context.Context, w io.Writer, opts Publis
 		return fmt.Errorf("publishing release images needs a registry to push to; set KO_DOCKER_REPO or --ko-docker-repo")
 	}
 	tag := e.SubstrateVersion()
-	if err := images.CheckReleaseTag(e.Cfg.KODockerRepo, tag); err != nil {
-		return fmt.Errorf("the build version: %w; set VERSION to the release tag", err)
+	if opts.AllowNonSemVerTag {
+		if err := images.CheckImageTag(e.Cfg.KODockerRepo, tag); err != nil {
+			return fmt.Errorf("the build version: %w; set VERSION to a valid image tag", err)
+		}
+	} else {
+		if err := images.CheckReleaseTag(e.Cfg.KODockerRepo, tag); err != nil {
+			return fmt.Errorf("the build version: %w; set VERSION to the release tag", err)
+		}
 	}
 	log.Stepf("publish_release_images (%s)", tag)
 	platforms, err := images.Platforms(e.Cfg.Root, e.Cfg.KODefaultPlatforms)
@@ -226,11 +250,7 @@ func (e *Env) PublishReleaseImages(ctx context.Context, w io.Writer, opts Publis
 	if !ok {
 		return fmt.Errorf("release images are labeled with the commit they were built from, and %s has none checked out", e.Cfg.Root)
 	}
-	labels := []string{
-		images.SourceLabel + "=" + images.SourceURL,
-		images.RevisionLabel + "=" + revision,
-		images.VersionLabel + "=" + tag,
-	}
+	labels := releaseImageLabels(opts.SourceURL, revision, tag)
 	// The Dockerfile images are slower to build and likelier to fail, so they
 	// go first: a failure there publishes nothing under the tag. They ignore
 	// DOCKER_BUILD_FLAGS, so a release restores no build cache.
