@@ -59,6 +59,23 @@ func CheckReleaseVersion(version string) error {
 	return nil
 }
 
+// ociImageTag matches a valid OCI Distribution Specification tag: starts with
+// an ASCII word character and contains at most 128 word/dot/hyphen characters.
+var ociImageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+
+// CheckImageTag returns an error unless tag makes a valid image reference
+// under repo. It runs before anything is built, so an empty tag or a value ko
+// would split, such as "strata-20261211,latest", publishes nothing.
+func CheckImageTag(repo, tag string) error {
+	if !ociImageTag.MatchString(tag) {
+		return fmt.Errorf("%q is not a valid OCI image tag", tag)
+	}
+	if _, err := name.NewTag(strings.TrimSuffix(repo, "/")+"/image:"+tag, name.StrictValidation); err != nil {
+		return fmt.Errorf("%s with tag %s is not a valid image reference: %w", repo, tag, err)
+	}
+	return nil
+}
+
 // CheckReleaseTag returns an error unless tag is a release tag that makes a
 // valid image reference under repo. It runs before anything is built, so a
 // stray tag or a value ko would split, such as "v1.2.3,latest", publishes
@@ -67,10 +84,7 @@ func CheckReleaseTag(repo, tag string) error {
 	if err := CheckReleaseVersion(tag); err != nil {
 		return err
 	}
-	if _, err := name.NewTag(strings.TrimSuffix(repo, "/")+"/image:"+tag, name.StrictValidation); err != nil {
-		return fmt.Errorf("%s with tag %s is not a valid image reference: %w", repo, tag, err)
-	}
-	return nil
+	return CheckImageTag(repo, tag)
 }
 
 // StaleTags returns a line for each of tagged whose tag does not name the

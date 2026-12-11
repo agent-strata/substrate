@@ -120,6 +120,61 @@ func TestPublishReleaseImagesRejectsANonReleaseTag(t *testing.T) {
 	}
 }
 
+func TestPublishReleaseImagesAllowNonSemVerTag(t *testing.T) {
+	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(srv.Close)
+	repo := strings.TrimPrefix(srv.URL, "http://") + "/substrate"
+	tag := "strata-20261211"
+	t.Setenv("VERSION", tag)
+
+	index := mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: empty.Image, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}},
+	)
+	for _, ref := range releaseImageRefs(repo, tag) {
+		parsed, err := name.ParseReference(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remote.WriteIndex(parsed, index); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e := &Env{Cfg: &config.Config{
+		Root:               t.TempDir(),
+		KODockerRepo:       repo,
+		KODefaultPlatforms: "linux/amd64",
+	}}
+	if err := e.PublishReleaseImages(t.Context(), io.Discard, PublishReleaseOptions{AllowNonSemVerTag: true}); err != nil {
+		t.Errorf("PublishReleaseImages(AllowNonSemVerTag=true) error = %v, want nil", err)
+	}
+
+	t.Setenv("VERSION", "strata-20261211,latest")
+	if err := e.PublishReleaseImages(t.Context(), io.Discard, PublishReleaseOptions{Overwrite: true, AllowNonSemVerTag: true}); err == nil {
+		t.Error("PublishReleaseImages(AllowNonSemVerTag=true) with comma-separated tag = nil, want an error")
+	}
+}
+
+func TestReleaseImageLabels(t *testing.T) {
+	wantDefault := []string{
+		images.SourceLabel + "=" + images.SourceURL,
+		images.RevisionLabel + "=abc123",
+		images.VersionLabel + "=v1.2.3",
+	}
+	if got := releaseImageLabels("", "abc123", "v1.2.3"); !slices.Equal(got, wantDefault) {
+		t.Errorf("releaseImageLabels(\"\") = %v, want %v", got, wantDefault)
+	}
+
+	wantCustom := []string{
+		images.SourceLabel + "=https://github.com/agent-strata/substrate",
+		images.RevisionLabel + "=abc123",
+		images.VersionLabel + "=strata-20261211",
+	}
+	if got := releaseImageLabels("https://github.com/agent-strata/substrate", "abc123", "strata-20261211"); !slices.Equal(got, wantCustom) {
+		t.Errorf("releaseImageLabels(custom) = %v, want %v", got, wantCustom)
+	}
+}
+
 // The release covers every released component and envoy-dataplane, each under
 // the name and tag that `deploy --image-repo --image-tag` looks up, and nothing
 // releases leave out.

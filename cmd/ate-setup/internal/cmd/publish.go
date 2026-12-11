@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/steps"
 )
 
@@ -67,7 +68,12 @@ built unless --overwrite is set. After pushing, every image is checked for
 every platform, and a missing one fails the command.`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		opts := steps.PublishReleaseOptions{Overwrite: env.Cfg.Resolved().Bool("publish.overwrite")}
+		r := env.Cfg.Resolved()
+		opts := steps.PublishReleaseOptions{
+			Overwrite:         r.Bool("publish.overwrite"),
+			SourceURL:         r.String("publish.sourceURL"),
+			AllowNonSemVerTag: r.Bool("publish.allowNonSemVerTag"),
+		}
 		return env.PublishReleaseImages(cmd.Context(), cmd.OutOrStdout(), opts)
 	},
 }
@@ -109,6 +115,18 @@ func init() {
 		Kind: config.KindBool, Default: "false",
 		Commands: []string{publishReleaseImagesPath},
 		Usage:    "Rebuild and replace images the registry already holds for the tag",
+	})
+	config.RegisterCommand(config.Setting{
+		Key: "publish.sourceURL", Env: "ATE_PUBLISH_SOURCE_URL", Flag: "source-url",
+		Kind: config.KindString, Default: images.SourceURL,
+		Commands: []string{publishReleaseImagesPath},
+		Usage:    "Repository URL written to the org.opencontainers.image.source label",
+	})
+	config.RegisterCommand(config.Setting{
+		Key: "publish.allowNonSemVerTag", Env: "ATE_PUBLISH_ALLOW_NON_SEMVER_TAG", Flag: "allow-non-semver-tag",
+		Kind: config.KindBool, Default: "false",
+		Commands: []string{publishReleaseImagesPath},
+		Usage:    "Allow publishing non-SemVer image tags (still requires a valid OCI tag)",
 	})
 	config.BindCommandFlags(publishReleaseImagesPath, publishReleaseImagesCmd.Flags())
 }
