@@ -65,22 +65,6 @@ func TestCheckReleaseTag(t *testing.T) {
 	}
 }
 
-func TestCheckImageTag(t *testing.T) {
-	for _, tag := range []string{"strata-20261211", "sha-39043554225a", "v1.2.3"} {
-		if err := CheckImageTag("ghcr.io/agent-strata/substrate", tag); err != nil {
-			t.Errorf("CheckImageTag(%q) = %v, want nil", tag, err)
-		}
-	}
-	for _, tag := range []string{"", "strata-20261211,latest", ".leading-dot", "-leading-dash", "has space", "strata-20261211@sha256:abc"} {
-		if err := CheckImageTag("ghcr.io/agent-strata/substrate", tag); err == nil {
-			t.Errorf("CheckImageTag(%q) = nil, want an error", tag)
-		}
-	}
-	if err := CheckImageTag("not a repo", "strata-20261211"); err == nil {
-		t.Error("CheckImageTag() with an invalid repository = nil, want an error")
-	}
-}
-
 // A tag that names an earlier push passes a platform check, so the digest is
 // compared too.
 func TestStaleTags(t *testing.T) {
@@ -111,30 +95,6 @@ func TestStaleTags(t *testing.T) {
 	}
 	if len(got) != 2 || !strings.Contains(got[0], "stale:v1 names") || !strings.Contains(got[1], "missing:v1: nothing was pushed") {
 		t.Errorf("StaleTags() = %q, want the stale and the missing tag", got)
-	}
-}
-
-func TestTagPublished(t *testing.T) {
-	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
-	t.Cleanup(srv.Close)
-	repo := strings.TrimPrefix(srv.URL, "http://") + "/substrate"
-
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
-	arm64 := v1.Platform{OS: "linux", Architecture: "arm64"}
-	pushIndex(t, repo+"/ateapi:sha-0c24d7b6a25e", amd64, arm64)
-	digest := indexDigest(t, repo+"/ateapi:sha-0c24d7b6a25e")
-	pushed := []string{repo + "/ateapi:sha-0c24d7b6a25e@" + digest}
-
-	targets := []string{repo + "/ateapi:strata-main", repo + "/ateapi:latest"}
-	if err := TagPublished(t.Context(), targets, pushed); err != nil {
-		t.Fatalf("TagPublished() error = %v", err)
-	}
-	stale, err := StaleTags(t.Context(), targets, pushed)
-	if err != nil {
-		t.Fatalf("StaleTags() error = %v", err)
-	}
-	if len(stale) != 0 {
-		t.Errorf("StaleTags() = %v, want none", stale)
 	}
 }
 

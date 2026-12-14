@@ -59,23 +59,6 @@ func CheckReleaseVersion(version string) error {
 	return nil
 }
 
-// ociImageTag matches a valid OCI Distribution Specification tag: starts with
-// an ASCII word character and contains at most 128 word/dot/hyphen characters.
-var ociImageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
-
-// CheckImageTag returns an error unless tag makes a valid image reference
-// under repo. It runs before anything is built, so an empty tag or a value ko
-// would split, such as "strata-20261211,latest", publishes nothing.
-func CheckImageTag(repo, tag string) error {
-	if !ociImageTag.MatchString(tag) {
-		return fmt.Errorf("%q is not a valid OCI image tag", tag)
-	}
-	if _, err := name.NewTag(strings.TrimSuffix(repo, "/")+"/image:"+tag, name.StrictValidation); err != nil {
-		return fmt.Errorf("%s with tag %s is not a valid image reference: %w", repo, tag, err)
-	}
-	return nil
-}
-
 // CheckReleaseTag returns an error unless tag is a release tag that makes a
 // valid image reference under repo. It runs before anything is built, so a
 // stray tag or a value ko would split, such as "v1.2.3,latest", publishes
@@ -84,7 +67,10 @@ func CheckReleaseTag(repo, tag string) error {
 	if err := CheckReleaseVersion(tag); err != nil {
 		return err
 	}
-	return CheckImageTag(repo, tag)
+	if _, err := name.NewTag(strings.TrimSuffix(repo, "/")+"/image:"+tag, name.StrictValidation); err != nil {
+		return fmt.Errorf("%s with tag %s is not a valid image reference: %w", repo, tag, err)
+	}
+	return nil
 }
 
 // StaleTags returns a line for each of tagged whose tag does not name the
@@ -121,49 +107,6 @@ func StaleTags(ctx context.Context, tagged, pushed []string) ([]string, error) {
 		}
 	}
 	return stale, nil
-}
-
-// TagPublished applies each target tag in tagged to the digest pushed for its
-// repository in pushed, preserving the pushed manifest or image index without
-// re-uploading blobs. pushed entries have the same form StaleTags expects
-// (repo/name:tag@sha256:... or repo/name@sha256:...).
-func TagPublished(ctx context.Context, tagged, pushed []string) error {
-	srcByRepo := make(map[string]string, len(pushed))
-	for _, ref := range pushed {
-		d, err := name.NewDigest(ref)
-		if err != nil {
-			return fmt.Errorf("%s is not a digest reference: %w", ref, err)
-		}
-		srcByRepo[d.Context().Name()] = ref
-	}
-	for _, ref := range tagged {
-		dst, err := name.NewTag(ref, name.StrictValidation)
-		if err != nil {
-			return fmt.Errorf("%s is not a valid image tag reference: %w", ref, err)
-		}
-		srcRef, ok := srcByRepo[dst.Context().Name()]
-		if !ok {
-			return fmt.Errorf("%s: nothing was pushed for it", ref)
-		}
-		src, err := name.ParseReference(srcRef)
-		if err != nil {
-			return fmt.Errorf("%s is not a valid image reference: %w", srcRef, err)
-		}
-		desc, err := remote.Get(src,
-			remote.WithContext(ctx),
-			remote.WithAuthFromKeychain(keychain),
-		)
-		if err != nil {
-			return fmt.Errorf("while fetching %s for tagging: %w", srcRef, err)
-		}
-		if err := remote.Tag(dst, desc,
-			remote.WithContext(ctx),
-			remote.WithAuthFromKeychain(keychain),
-		); err != nil {
-			return fmt.Errorf("while tagging %s as %s: %w", srcRef, ref, err)
-		}
-	}
-	return nil
 }
 
 // Platforms returns the platforms a build produces, the way ko chooses them:
