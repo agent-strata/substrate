@@ -114,49 +114,77 @@ type chainedServerAuthenticator struct {
 	jwt jwtServerAuthenticator
 }
 
+// ClientTLSInfo wraps credentials.TLSInfo with the trust source that verified
+// the client certificate during the TLS handshake.
+type ClientTLSInfo struct {
+	credentials.TLSInfo
+	TrustSource string
+}
+
+// ExtractTLSInfo extracts the underlying credentials.TLSInfo and client
+// certificate trust source from authInfo. A plain credentials.TLSInfo without a
+// ClientTLSInfo wrapper defaults to principal.TrustSourcePodIdentity for
+// callers that do not configure separate client CA pools.
+func ExtractTLSInfo(authInfo credentials.AuthInfo) (credentials.TLSInfo, string, bool) {
+	switch info := authInfo.(type) {
+	case ClientTLSInfo:
+		return info.TLSInfo, info.TrustSource, true
+	case *ClientTLSInfo:
+		if info == nil {
+			return credentials.TLSInfo{}, "", false
+		}
+		return info.TLSInfo, info.TrustSource, true
+	case credentials.TLSInfo:
+		return info, principal.TrustSourcePodIdentity, true
+	default:
+		return credentials.TLSInfo{}, "", false
+	}
+}
+
 func (a chainedServerAuthenticator) authenticate(ctx context.Context) (context.Context, error) {
-	if id, ok := mtlsPeerIdentity(ctx); ok {
+	if id, trustSource, ok := mtlsPeerIdentity(ctx); ok {
 		return principal.InjectContext(ctx, principal.PrincipalInfo{
-			ID:   id,
-			Kind: principal.KindMTLS,
+			ID:          id,
+			Kind:        principal.KindMTLS,
+			TrustSource: trustSource,
 		}), nil
 	}
 	return a.jwt.authenticate(ctx)
 }
 
 // mtlsPeerIdentity extracts the client identity (the first URI SAN, a SPIFFE
-// ID) from the transport-authenticated peer certificate.
-func mtlsPeerIdentity(ctx context.Context) (string, bool) {
+// ID) and trust source from the transport-authenticated peer certificate.
+func mtlsPeerIdentity(ctx context.Context) (string, string, bool) {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p.AuthInfo == nil {
 		slog.DebugContext(ctx, "No mTLS peer identity: no peer or auth info in context.")
-		return "", false
+		return "", "", false
 	}
 
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	tlsInfo, trustSource, ok := ExtractTLSInfo(p.AuthInfo)
 	if !ok {
 		slog.DebugContext(ctx, "No mTLS peer identity: no TLS info in context.")
-		return "", false
+		return "", "", false
 	}
 
 	if len(tlsInfo.State.PeerCertificates) == 0 {
 		slog.DebugContext(ctx, "No mTLS peer identity: no peer certificates in TLS info.")
-		return "", false
+		return "", "", false
 	}
 
 	clientCert := tlsInfo.State.PeerCertificates[0]
 	if len(clientCert.URIs) == 0 {
 		slog.DebugContext(ctx, "No mTLS peer identity: no URIs in peer certificate.")
-		return "", false
+		return "", "", false
 	}
 
 	id := clientCert.URIs[0].String()
 	if id == "" {
 		slog.DebugContext(ctx, "No mTLS peer identity: client cert URI is empty string")
-		return "", false
+		return "", "", false
 	}
-	slog.InfoContext(ctx, "Authentication successful", slog.String("id", id))
-	return id, true
+	slog.InfoContext(ctx, "Authentication successful", slog.String("id", id), slog.String("trust_source", trustSource))
+	return id, trustSource, true
 }
 
 type jwtServerAuthenticator struct {

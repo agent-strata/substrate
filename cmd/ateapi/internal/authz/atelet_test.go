@@ -72,7 +72,11 @@ func TestUnaryServerInterceptor_AteletOnNode(t *testing.T) {
 	// callerCtx is a request from id, authenticated by kind, over a connection
 	// presenting cert (none if nil).
 	callerCtx := func(id, kind string, cert *x509.Certificate) context.Context {
-		return principal.InjectContext(ateletauthtest.ContextWith(cert), principal.PrincipalInfo{ID: id, Kind: kind})
+		p := principal.PrincipalInfo{ID: id, Kind: kind}
+		if kind == principal.KindMTLS {
+			p.TrustSource = principal.TrustSourcePodIdentity
+		}
+		return principal.InjectContext(ateletauthtest.ContextWith(cert), p)
 	}
 	ateletOn := func(node string) context.Context {
 		return callerCtx(ateletID, principal.KindMTLS, ateletauthtest.CertOn(t, node))
@@ -150,6 +154,17 @@ func TestUnaryServerInterceptor_AteletOnNode(t *testing.T) {
 			// A bearer token whose subject is atelet's SPIFFE ID is not atelet.
 			name:     "jwt with atelet ID goes to OpenFGA",
 			ctx:      callerCtx(ateletID, principal.KindJWT, nil),
+			method:   getEgressMethod,
+			req:      getEgress,
+			wantCode: codes.Internal,
+		},
+		{
+			// A client cert chained to an extra client CA is not atelet.
+			name: "extra-client CA with atelet ID goes to OpenFGA",
+			ctx: principal.InjectContext(
+				ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-1")),
+				principal.PrincipalInfo{ID: ateletID, Kind: principal.KindMTLS, TrustSource: principal.TrustSourceExtraClient},
+			),
 			method:   getEgressMethod,
 			req:      getEgress,
 			wantCode: codes.Internal,

@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"go.ate.dev/substrate/internal/principal"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -104,6 +105,100 @@ func TestContextualTuples(t *testing.T) {
 			got := contextualTuples(tc.object)
 			if diff := cmp.Diff(tc.want, got, protocmp.Transform()); diff != "" {
 				t.Errorf("contextualTuples(%q) mismatch (-want +got):\n%s", tc.object, diff)
+			}
+		})
+	}
+}
+
+func TestSystemGrantsTrustSeparation(t *testing.T) {
+	system := testSystemPrincipals()
+	parsed, err := parseSystemPrincipals(system)
+	if err != nil {
+		t.Fatalf("parseSystemPrincipals() error = %v", err)
+	}
+	a := &Authorizer{systemPrincipals: parsed}
+
+	tests := []struct {
+		name      string
+		principal principal.PrincipalInfo
+		want      []*openfgav1.TupleKey
+	}{
+		{
+			name: "pod-identity controller receives controller role",
+			principal: principal.PrincipalInfo{
+				ID:          system.ControllerSPIFFEID,
+				Kind:        principal.KindMTLS,
+				TrustSource: principal.TrustSourcePodIdentity,
+			},
+			want: []*openfgav1.TupleKey{{
+				User:     formatUser(system.ControllerSPIFFEID),
+				Relation: RoleController,
+				Object:   GlobalRootObject,
+			}},
+		},
+		{
+			name: "pod-identity api-server-sidecar receives api_server_sidecar role",
+			principal: principal.PrincipalInfo{
+				ID:          system.APIServerSidecarSPIFFEID,
+				Kind:        principal.KindMTLS,
+				TrustSource: principal.TrustSourcePodIdentity,
+			},
+			want: []*openfgav1.TupleKey{{
+				User:     formatUser(system.APIServerSidecarSPIFFEID),
+				Relation: RoleAPIServerSidecar,
+				Object:   GlobalRootObject,
+			}},
+		},
+		{
+			name: "extra-client CA claiming controller receives no system role",
+			principal: principal.PrincipalInfo{
+				ID:          system.ControllerSPIFFEID,
+				Kind:        principal.KindMTLS,
+				TrustSource: principal.TrustSourceExtraClient,
+			},
+			want: nil,
+		},
+		{
+			name: "extra-client CA claiming api-server-sidecar receives no system role",
+			principal: principal.PrincipalInfo{
+				ID:          system.APIServerSidecarSPIFFEID,
+				Kind:        principal.KindMTLS,
+				TrustSource: principal.TrustSourceExtraClient,
+			},
+			want: nil,
+		},
+		{
+			name: "mTLS with empty trust source fails closed",
+			principal: principal.PrincipalInfo{
+				ID:   system.ControllerSPIFFEID,
+				Kind: principal.KindMTLS,
+			},
+			want: nil,
+		},
+		{
+			name: "JWT claiming controller receives no system role",
+			principal: principal.PrincipalInfo{
+				ID:   system.ControllerSPIFFEID,
+				Kind: principal.KindJWT,
+			},
+			want: nil,
+		},
+		{
+			name: "pod-identity non-system principal receives no system role",
+			principal: principal.PrincipalInfo{
+				ID:          "spiffe://cluster.local/ns/default/sa/brain",
+				Kind:        principal.KindMTLS,
+				TrustSource: principal.TrustSourcePodIdentity,
+			},
+			want: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := a.systemGrants(tc.principal, formatUser(tc.principal.ID))
+			if diff := cmp.Diff(tc.want, got, protocmp.Transform()); diff != "" {
+				t.Errorf("systemGrants(%+v) mismatch (-want +got):\n%s", tc.principal, diff)
 			}
 		})
 	}

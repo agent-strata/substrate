@@ -23,11 +23,19 @@ const (
 	KindJWT  = "jwt"
 )
 
+// TrustSource values for mTLS PrincipalInfo, identifying which CA trust bundle
+// verified the client certificate.
+const (
+	TrustSourcePodIdentity = "pod-identity"
+	TrustSourceExtraClient = "extra-client"
+)
+
 // PrincipalInfo contains information about an authenticated principal.
 type PrincipalInfo struct {
-	ID     string
-	Kind   string
-	Issuer string
+	ID          string
+	Kind        string
+	Issuer      string
+	TrustSource string
 }
 
 type contextKey struct{}

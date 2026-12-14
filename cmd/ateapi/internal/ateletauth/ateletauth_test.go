@@ -15,11 +15,20 @@
 package ateletauth_test
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"testing"
 
+	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth/ateletauthtest"
+	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/installdefaults"
+	"go.ate.dev/substrate/internal/principal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 )
 
 // TestAuthenticateHonorsConfiguredIdentity checks that the identity
@@ -50,4 +59,31 @@ func TestAuthenticateHonorsConfiguredIdentity(t *testing.T) {
 				installdefaults.SystemNamespace, relocated)
 		}
 	})
+}
+
+func TestAuthenticateRequiresPodIdentityTrustSource(t *testing.T) {
+	const node = "test-node"
+	ateletID := installdefaults.AteletSPIFFEID(installdefaults.SystemNamespace)
+	cert := ateletauthtest.CertOn(t, node)
+
+	ctxWithTrust := func(trustSource string) context.Context {
+		return peer.NewContext(context.Background(), &peer.Peer{
+			AuthInfo: apiauthn.ClientTLSInfo{
+				TLSInfo: credentials.TLSInfo{
+					State: tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}},
+				},
+				TrustSource: trustSource,
+			},
+		})
+	}
+
+	if _, err := ateletauth.Authenticate(ctxWithTrust(principal.TrustSourcePodIdentity), ateletID); err != nil {
+		t.Fatalf("Authenticate() with pod-identity trust source = %v, want nil", err)
+	}
+	for _, trustSource := range []string{principal.TrustSourceExtraClient, ""} {
+		_, err := ateletauth.Authenticate(ctxWithTrust(trustSource), ateletID)
+		if got := apierror.Code(err); got != codes.PermissionDenied {
+			t.Errorf("Authenticate() with trust source %q: code = %v (err = %v), want PermissionDenied", trustSource, got, err)
+		}
+	}
 }

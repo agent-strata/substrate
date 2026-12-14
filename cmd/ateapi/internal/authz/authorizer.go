@@ -41,7 +41,7 @@ type Authorizer struct {
 	// systemPrincipals maps the OpenFGA user strings of Substrate's own
 	// components to the system roles they hold on global:root. Like
 	// bootstrapOwners they are contextual tuples, but they only apply to
-	// principals authenticated over mTLS.
+	// principals authenticated over mTLS chained to the pod-identity CA.
 	//
 	// TODO: consider storing system grants as tuples, written from the
 	// configuration at startup, so they are visible through the API. That
@@ -69,16 +69,7 @@ func (a *Authorizer) Check(ctx context.Context, relation, object string) error {
 		return apierror.Unauthenticated("unauthenticated: missing principal in context")
 	}
 	user := formatUser(p.ID)
-	var grants []*openfgav1.TupleKey
-	if p.Kind == principal.KindMTLS {
-		for _, role := range a.systemPrincipals[user] {
-			grants = append(grants, &openfgav1.TupleKey{
-				User:     user,
-				Relation: role,
-				Object:   GlobalRootObject,
-			})
-		}
-	}
+	grants := a.systemGrants(p, user)
 	allowed, err := a.checkRaw(ctx, user, relation, object, grants...)
 	if err != nil {
 		return err
@@ -87,6 +78,29 @@ func (a *Authorizer) Check(ctx context.Context, relation, object string) error {
 		return apierror.PermissionDenied("permission denied: principal %q lacks %q on %q", user, relation, object)
 	}
 	return nil
+}
+
+// systemGrants returns contextual system role tuples for Substrate's own
+// components. Grants are issued only for mTLS principals whose client
+// certificate chained to the pod-identity CA, never for JWTs or extra client
+// CAs.
+func (a *Authorizer) systemGrants(p principal.PrincipalInfo, user string) []*openfgav1.TupleKey {
+	if p.Kind != principal.KindMTLS || p.TrustSource != principal.TrustSourcePodIdentity {
+		return nil
+	}
+	roles := a.systemPrincipals[user]
+	if len(roles) == 0 {
+		return nil
+	}
+	grants := make([]*openfgav1.TupleKey, 0, len(roles))
+	for _, role := range roles {
+		grants = append(grants, &openfgav1.TupleKey{
+			User:     user,
+			Relation: role,
+			Object:   GlobalRootObject,
+		})
+	}
+	return grants
 }
 
 // checkRaw reports whether user has relation on object. Besides the stored

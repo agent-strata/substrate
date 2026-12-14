@@ -91,7 +91,7 @@ func (a *AteletAuthorizer) node(ctx context.Context) (string, bool, error) {
 		return "", false, nil
 	}
 	p, ok := principal.FromContext(ctx)
-	if !ok || p.Kind != principal.KindMTLS || p.ID != a.spiffeID {
+	if !ok || p.Kind != principal.KindMTLS || p.TrustSource != principal.TrustSourcePodIdentity || p.ID != a.spiffeID {
 		return "", false, nil
 	}
 	// TODO: Put NodeName on PrincipalInfo; apiauthn reads it from the

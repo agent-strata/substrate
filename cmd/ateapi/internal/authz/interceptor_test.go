@@ -677,7 +677,10 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 	mintCert := rpcCall{ateapi.Control_MintActorCertificate_FullMethodName, &ateapi.MintActorCertificateRequest{Actor: actor}}
 
 	mtls := func(id string) principal.PrincipalInfo {
-		return principal.PrincipalInfo{ID: id, Kind: principal.KindMTLS}
+		return principal.PrincipalInfo{ID: id, Kind: principal.KindMTLS, TrustSource: principal.TrustSourcePodIdentity}
+	}
+	extraMTLS := func(id string) principal.PrincipalInfo {
+		return principal.PrincipalInfo{ID: id, Kind: principal.KindMTLS, TrustSource: principal.TrustSourceExtraClient}
 	}
 	jwt := func(id string) principal.PrincipalInfo {
 		return principal.PrincipalInfo{ID: id, Kind: principal.KindJWT}
@@ -743,6 +746,15 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		{"api server sidecar cannot resume actor", mtls(pluginID), resume, codes.PermissionDenied},
 		{"api server sidecar cannot mint actor JWT", mtls(pluginID), mintJWT, codes.PermissionDenied},
 		{"api server sidecar cannot get worker", mtls(pluginID), getWorker, codes.PermissionDenied},
+
+		// A certificate signed solely by an extra client CA claiming a system
+		// SPIFFE ID gets no system roles.
+		{"extra CA with controller ID cannot create worker", extraMTLS(controllerID), createWorker, codes.PermissionDenied},
+		{"extra CA with egress ID cannot get actor", extraMTLS(egressID), getActor, codes.PermissionDenied},
+		{"extra CA with egress ID cannot mint actor JWT", extraMTLS(egressID), mintJWT, codes.PermissionDenied},
+		{"extra CA with router ID cannot resume actor", extraMTLS(routerID), resume, codes.PermissionDenied},
+		{"extra CA with atelet ID cannot get egress policy", extraMTLS(ateletID), getEgress, codes.PermissionDenied},
+		{"extra CA with api server sidecar ID cannot get actor", extraMTLS(pluginID), getActor, codes.PermissionDenied},
 
 		// A bearer token whose subject is a granted SPIFFE ID gets nothing.
 		{"jwt with controller ID cannot create worker", jwt(controllerID), createWorker, codes.PermissionDenied},

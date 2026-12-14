@@ -20,9 +20,10 @@ import (
 	"context"
 	"log/slog"
 
+	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/principal"
 	"go.ate.dev/substrate/internal/substratex509"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 )
 
@@ -46,13 +47,18 @@ func Authenticate(ctx context.Context, ateletSPIFFEID string) (*Caller, error) {
 		return nil, apierror.Unauthenticated("no peer transport information found")
 	}
 
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	tlsInfo, trustSource, ok := apiauthn.ExtractTLSInfo(p.AuthInfo)
 	if !ok {
 		return nil, apierror.Unauthenticated("unexpected peer transport credentials")
 	}
 
 	if len(tlsInfo.State.PeerCertificates) == 0 {
 		return nil, apierror.Unauthenticated("could not verify peer certificate")
+	}
+	if trustSource != principal.TrustSourcePodIdentity {
+		slog.WarnContext(ctx, "Denied: caller certificate did not chain to pod-identity CA",
+			slog.String("trust_source", trustSource))
+		return nil, denied()
 	}
 	leaf := tlsInfo.State.PeerCertificates[0]
 

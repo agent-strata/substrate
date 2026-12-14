@@ -15,8 +15,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,6 +28,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,6 +48,7 @@ import (
 	"go.ate.dev/substrate/internal/oidcjwt"
 	"go.ate.dev/substrate/internal/pluginsocket"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/principal"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/serverboot"
 	"go.ate.dev/substrate/internal/serverboot/pprofserver"
@@ -92,6 +96,7 @@ var (
 
 	actorIDCAPoolFile      = pflag.String("actor-id-ca-pool", "", "The file that contains the CA pool for signing actor JWTs")
 	podIdentityCACerts     = pflag.String("pod-identity-ca-certs", "", "The file that contains the pod-identity CA bundle, used both for verifying client certificates presented to the gRPC server and for verifying atelet serving certificates when dialing atelet. If empty, client-cert verification is disabled and atelet dials will fail.")
+	extraClientCACerts     = pflag.String("extra-client-ca-certs", "", "Optional file containing extra client CA certificates (PEM) used only for verifying client certificates presented to the gRPC server, never for dialing atelet. Clients authenticated solely through this bundle do not receive Substrate system component roles. Missing or empty files are ignored.")
 	ateletClientCredBundle = pflag.String("atelet-client-cred-bundle", "", "Credential bundle presented as the client certificate when dialing atelet.")
 	ateletServiceAccount   = pflag.String("atelet-service-account", installdefaults.AteletServiceAccount, "ServiceAccount atelet runs as. It is the service-account segment of the SPIFFE ID expected on atelet's certificate, so it has to match what the deployment actually creates; a deployment that prefixes resource names needs it set.")
 
@@ -452,6 +457,7 @@ func logFlagValues(ctx context.Context) {
 		slog.String("actor-jwt-issuer", *actorJWTIssuer),
 		slog.String("actor-id-ca-pool", *actorIDCAPoolFile),
 		slog.String("pod-identity-ca-certs", *podIdentityCACerts),
+		slog.String("extra-client-ca-certs", *extraClientCACerts),
 		slog.String("atelet-client-cred-bundle", *ateletClientCredBundle),
 		slog.Duration("drain-delay", *drainDelay),
 		slog.Duration("drain-timeout", *drainTimeout),
@@ -549,45 +555,51 @@ func newKubeClient() (*kubernetes.Clientset, error) {
 	return clientset, nil
 }
 
-// buildServerCreds composes gRPC TransportCredentials over the server bundle
-// and pod-identity CA pool named by flags.
+// buildServerCreds composes gRPC TransportCredentials over the server bundle,
+// pod-identity CA pool, and optional extra client CA pool named by flags.
 func buildServerCreds(ctx context.Context) (credentials.TransportCredentials, error) {
-	cfg, err := buildServerTLSConfig(ctx, *grpcServerCredBundle, *podIdentityCACerts)
+	return buildServerCredsFromPaths(ctx, *grpcServerCredBundle, *podIdentityCACerts, *extraClientCACerts)
+}
+
+// buildServerCredsFromPaths builds gRPC TransportCredentials that verify client
+// certificates against the pod-identity CA bundle and optional extra client CA
+// bundle, tagging each mTLS connection with its trust source at handshake time
+// so only certificates chained to the pod-identity CA receive system roles.
+func buildServerCredsFromPaths(ctx context.Context, credBundlePath, caCertsPath, extraCACertsPath string) (credentials.TransportCredentials, error) {
+	loadClientTrust, err := buildClientTrustLoader(ctx, caCertsPath, extraCACertsPath)
 	if err != nil {
 		return nil, err
 	}
-	return credentials.NewTLS(cfg), nil
+	return &serverTransportCreds{
+		serverCert:      credbundle.Loader(credBundlePath),
+		loadClientTrust: loadClientTrust,
+	}, nil
 }
 
-// buildServerTLSConfig loads the server bundle and, if caCertsPath is set,
-// the pod-identity CA pool (if not, client certs stay optional), and
-// composes the TLS config for the ateapi gRPC server.
-func buildServerTLSConfig(ctx context.Context, credBundlePath, caCertsPath string) (*tls.Config, error) {
+// buildServerTLSConfig loads the server bundle and, if caCertsPath or
+// extraCACertsPath is set, the client CA pools (if neither is set, client certs
+// stay optional), and composes the TLS config for the ateapi gRPC server.
+func buildServerTLSConfig(ctx context.Context, credBundlePath, caCertsPath, extraCACertsPath string) (*tls.Config, error) {
 	serverCert := credbundle.Loader(credBundlePath)
 	// Client certs stay optional at the transport level: certless clients
 	// such as kubectl-ate authenticate with a Bearer token in the
 	// ateapiauth interceptor.
 	const clientAuth = tls.VerifyClientCertIfGiven
 
-	if caCertsPath == "" {
+	loadClientTrust, err := buildClientTrustLoader(ctx, caCertsPath, extraCACertsPath)
+	if err != nil {
+		return nil, err
+	}
+	if loadClientTrust == nil {
 		return &tls.Config{
 			GetCertificate: serverCert,
 			ClientAuth:     clientAuth,
 		}, nil
 	}
 
-	// Load once so a missing or unparsable trust bundle fails the pod
-	// promptly; GetConfigForClient below reloads it for every connection, so
-	// a pod-identity CA rotation verifies without an ateapi restart.
-	loadClientCAs := credbundle.PoolLoader(caCertsPath)
-	if _, err := loadClientCAs(); err != nil {
-		return nil, fmt.Errorf("load pod-identity CA: %w", err)
-	}
-	slog.InfoContext(ctx, "Using pod-identity CA for client-cert verification", slog.String("path", caCertsPath))
-
 	return &tls.Config{
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-			clientCAs, err := loadClientCAs()
+			_, clientCAs, err := loadClientTrust()
 			if err != nil {
 				return nil, err
 			}
@@ -598,6 +610,268 @@ func buildServerTLSConfig(ctx context.Context, credBundlePath, caCertsPath strin
 			}, nil
 		},
 	}, nil
+}
+
+// buildClientTrustLoader returns a per-handshake loader returning both the
+// pod-identity CA pool and the combined client CA pool (pod-identity plus
+// optional extra client CAs). Returns (nil, nil) when both paths are empty.
+func buildClientTrustLoader(ctx context.Context, caCertsPath, extraCACertsPath string) (func() (podPool, clientCAs *x509.CertPool, err error), error) {
+	if caCertsPath == "" && extraCACertsPath == "" {
+		return nil, nil
+	}
+
+	var loadPod func() (*x509.CertPool, error)
+	if caCertsPath != "" {
+		// Load once so a missing or unparsable pod-identity trust bundle fails
+		// the pod promptly; per-handshake calls reload it automatically on
+		// rotation without an ateapi restart.
+		loadPod = credbundle.PoolLoader(caCertsPath)
+		if _, err := loadPod(); err != nil {
+			return nil, fmt.Errorf("load pod-identity CA: %w", err)
+		}
+		slog.InfoContext(ctx, "Using pod-identity CA for client-cert verification", slog.String("path", caCertsPath))
+	}
+
+	var extraCache *extraCAPoolCache
+	if extraCACertsPath != "" {
+		extraCache = newExtraCAPoolCache(extraCACertsPath)
+		_, pool, err := extraCache.get()
+		if err != nil {
+			return nil, fmt.Errorf("load extra client CA: %w", err)
+		}
+		if pool != nil {
+			slog.InfoContext(ctx, "Using extra client CA bundle for client-cert verification", slog.String("path", extraCACertsPath))
+		} else {
+			slog.InfoContext(ctx, "Extra client CA bundle is currently missing or empty; will reload if populated", slog.String("path", extraCACertsPath))
+		}
+	}
+
+	cache := &clientTrustCache{
+		ctx:       ctx,
+		loadPod:   loadPod,
+		loadExtra: extraCache,
+	}
+	return cache.load, nil
+}
+
+// extraCAPoolCache wraps credbundle.PoolLoader for an optional extra client CA
+// file. Missing or empty (including whitespace-only) files yield (nil, nil, nil)
+// so non-SPIRE installs start and run without error, while populated bundles
+// are cached and reloaded on rotation.
+type extraCAPoolCache struct {
+	path       string
+	poolLoader func() (*x509.CertPool, error)
+
+	mu       sync.Mutex
+	fi       os.FileInfo
+	pemBytes []byte
+	pool     *x509.CertPool
+}
+
+func newExtraCAPoolCache(path string) *extraCAPoolCache {
+	return &extraCAPoolCache{
+		path:       path,
+		poolLoader: credbundle.PoolLoader(path),
+	}
+}
+
+func (c *extraCAPoolCache) get() ([]byte, *x509.CertPool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	fi, err := os.Stat(c.path)
+	if errors.Is(err, os.ErrNotExist) {
+		c.fi, c.pemBytes, c.pool = nil, nil, nil
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("while getting file info for extra client CA bundle %q: %w", c.path, err)
+	}
+	if fi.Size() == 0 {
+		c.fi, c.pemBytes, c.pool = fi, nil, nil
+		return nil, nil, nil
+	}
+	if c.fi != nil && os.SameFile(c.fi, fi) && fi.ModTime().Equal(c.fi.ModTime()) && fi.Size() == c.fi.Size() {
+		return c.pemBytes, c.pool, nil
+	}
+
+	pemBytes, err := os.ReadFile(c.path)
+	if errors.Is(err, os.ErrNotExist) {
+		c.fi, c.pemBytes, c.pool = nil, nil, nil
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("while reading extra client CA bundle %q: %w", c.path, err)
+	}
+	if len(bytes.TrimSpace(pemBytes)) == 0 {
+		c.fi, c.pemBytes, c.pool = fi, nil, nil
+		return nil, nil, nil
+	}
+
+	pool, err := c.poolLoader()
+	if errors.Is(err, os.ErrNotExist) {
+		c.fi, c.pemBytes, c.pool = nil, nil, nil
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	c.fi, c.pemBytes, c.pool = fi, pemBytes, pool
+	return pemBytes, pool, nil
+}
+
+// clientTrustCache caches the combined (pod-identity + extra client) CertPool
+// keyed by the underlying cached pool pointers so steady-state handshakes avoid
+// cloning or re-parsing certificates.
+type clientTrustCache struct {
+	ctx       context.Context
+	loadPod   func() (*x509.CertPool, error)
+	loadExtra *extraCAPoolCache
+
+	mu           sync.Mutex
+	lastPod      *x509.CertPool
+	lastExtra    *x509.CertPool
+	lastCombined *x509.CertPool
+}
+
+func (c *clientTrustCache) load() (*x509.CertPool, *x509.CertPool, error) {
+	var (
+		podPool *x509.CertPool
+		err     error
+	)
+	if c.loadPod != nil {
+		podPool, err = c.loadPod()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if c.loadExtra == nil {
+		return podPool, podPool, nil
+	}
+
+	extraPEM, extraPool, extraErr := c.loadExtra.get()
+	if extraErr != nil {
+		if podPool == nil {
+			return nil, nil, extraErr
+		}
+		slog.WarnContext(c.ctx, "Failed to load extra client CA bundle; continuing with pod-identity CA only",
+			slog.String("path", c.loadExtra.path), slog.Any("err", extraErr))
+		return podPool, podPool, nil
+	}
+	if extraPool == nil {
+		return podPool, podPool, nil
+	}
+	if podPool == nil {
+		return nil, extraPool, nil
+	}
+
+	c.mu.Lock()
+	if c.lastCombined != nil && c.lastPod == podPool && c.lastExtra == extraPool {
+		combined := c.lastCombined
+		c.mu.Unlock()
+		return podPool, combined, nil
+	}
+	c.mu.Unlock()
+
+	combined := podPool.Clone()
+	combined.AppendCertsFromPEM(extraPEM)
+
+	c.mu.Lock()
+	c.lastPod, c.lastExtra, c.lastCombined = podPool, extraPool, combined
+	c.mu.Unlock()
+	return podPool, combined, nil
+}
+
+// serverTransportCreds implements credentials.TransportCredentials for ateapi's
+// gRPC server, tagging verified client certificates with the CA trust source
+// they chained to at handshake time.
+type serverTransportCreds struct {
+	serverCert      func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	loadClientTrust func() (podPool, clientCAs *x509.CertPool, err error)
+}
+
+func (c *serverTransportCreds) ClientHandshake(context.Context, string, net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return nil, nil, errors.New("serverTransportCreds does not support ClientHandshake")
+}
+
+func (c *serverTransportCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	var (
+		podPool   *x509.CertPool
+		clientCAs *x509.CertPool
+		err       error
+	)
+	if c.loadClientTrust != nil {
+		podPool, clientCAs, err = c.loadClientTrust()
+		if err != nil {
+			_ = rawConn.Close()
+			return nil, nil, err
+		}
+	}
+	connCfg := &tls.Config{
+		GetCertificate: c.serverCert,
+		ClientAuth:     tls.VerifyClientCertIfGiven,
+		ClientCAs:      clientCAs,
+	}
+	conn, authInfo, err := credentials.NewTLS(connCfg).ServerHandshake(rawConn)
+	if err != nil {
+		return nil, nil, err
+	}
+	tlsInfo, ok := authInfo.(credentials.TLSInfo)
+	if !ok {
+		return conn, authInfo, nil
+	}
+	trustSource := classifyClientCert(tlsInfo.State.PeerCertificates, tlsInfo.State.VerifiedChains, podPool, clientCAs)
+	return conn, apiauthn.ClientTLSInfo{
+		TLSInfo:     tlsInfo,
+		TrustSource: trustSource,
+	}, nil
+}
+
+func (c *serverTransportCreds) Info() credentials.ProtocolInfo {
+	return credentials.ProtocolInfo{
+		SecurityProtocol: "tls",
+		SecurityVersion:  "1.2",
+	}
+}
+
+func (c *serverTransportCreds) Clone() credentials.TransportCredentials {
+	return &serverTransportCreds{
+		serverCert:      c.serverCert,
+		loadClientTrust: c.loadClientTrust,
+	}
+}
+
+func (c *serverTransportCreds) OverrideServerName(string) error {
+	return nil
+}
+
+// classifyClientCert identifies whether a TLS-verified client certificate
+// chained to the pod-identity CA pool or only to the extra client CA pool.
+func classifyClientCert(peerCerts []*x509.Certificate, verifiedChains [][]*x509.Certificate, podPool, clientCAs *x509.CertPool) string {
+	if len(peerCerts) == 0 || len(verifiedChains) == 0 {
+		return ""
+	}
+	if podPool == nil {
+		if clientCAs != nil {
+			return principal.TrustSourceExtraClient
+		}
+		return ""
+	}
+	if clientCAs == podPool {
+		return principal.TrustSourcePodIdentity
+	}
+	opts := x509.VerifyOptions{
+		Roots:         podPool,
+		Intermediates: x509.NewCertPool(),
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	for _, cert := range peerCerts[1:] {
+		opts.Intermediates.AddCert(cert)
+	}
+	if _, err := peerCerts[0].Verify(opts); err == nil {
+		return principal.TrustSourcePodIdentity
+	}
+	return principal.TrustSourceExtraClient
 }
 
 func buildJWTProviders(ctx context.Context, cfg *apiconfig.AuthenticationConfig) (apiauthn.ServerConfig, error) {

@@ -202,6 +202,7 @@ spec:
           - --actor-id-ca-pool=/run/actor-id-ca-pool/pool.json
           - --atelet-client-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem
           - --pod-identity-ca-certs=/run/podidentity.podcert.ate.dev/trust-bundle.pem
+          - --extra-client-ca-certs=/run/extra-client-ca/trust-bundle.pem
           # TODO(lior):Remove when egress API pr is merged. This turns on pluggable actor
           # egress cluster-wide. ateapi stamps this address onto every atelet
           # Run/Restore, ateworker hands it to atunnel, and actor TCP egress is
@@ -267,6 +268,13 @@ spec:
         # atelet's serving certificate.
         - name: "podidentity"
           mountPath: "/run/podidentity.podcert.ate.dev"
+        # extra-client-ca: optional extra client CA trust bundle (for example,
+        # an external SPIRE CA) accepted for mTLS client authentication only.
+        # Clients authenticated only through this bundle do not receive
+        # Substrate system component roles.
+        - name: "extra-client-ca"
+          mountPath: "/run/extra-client-ca"
+          readOnly: true
         # postgres: separate owner and read/write certificates, with each login as its CN.
         - name: "postgres"
           mountPath: "/run/postgres.podcert.ate.dev"
@@ -362,6 +370,16 @@ spec:
                 matchLabels:
                   podcert.ate.dev/canarying: live
               path: trust-bundle.pem
+      - name: "extra-client-ca"
+        projected:
+          sources:
+          - clusterTrustBundle:
+              signerName: podidentity.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: spire
+              path: trust-bundle.pem
+              optional: true
       - name: "postgres"
         projected:
           sources:

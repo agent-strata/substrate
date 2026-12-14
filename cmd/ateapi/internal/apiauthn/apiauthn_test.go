@@ -127,13 +127,39 @@ func TestChainedServerAuthenticatorPrincipal(t *testing.T) {
 		{
 			name:     "certificate with SPIFFE URI SAN",
 			ctx:      spiffePeer(context.Background()),
-			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS},
+			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS, TrustSource: principal.TrustSourcePodIdentity},
 			wantCode: codes.OK,
 		},
 		{
 			name:     "certificate takes precedence over bearer",
 			ctx:      withBearer(spiffePeer(context.Background()), testGoodToken),
-			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS},
+			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS, TrustSource: principal.TrustSourcePodIdentity},
+			wantCode: codes.OK,
+		},
+		{
+			name: "certificate from pod-identity CA via ClientTLSInfo",
+			ctx: peer.NewContext(context.Background(), &peer.Peer{
+				AuthInfo: ClientTLSInfo{
+					TLSInfo: credentials.TLSInfo{State: tls.ConnectionState{
+						PeerCertificates: []*x509.Certificate{{URIs: []*url.URL{spiffeID}}},
+					}},
+					TrustSource: principal.TrustSourcePodIdentity,
+				},
+			}),
+			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS, TrustSource: principal.TrustSourcePodIdentity},
+			wantCode: codes.OK,
+		},
+		{
+			name: "certificate from extra client CA via ClientTLSInfo",
+			ctx: peer.NewContext(context.Background(), &peer.Peer{
+				AuthInfo: ClientTLSInfo{
+					TLSInfo: credentials.TLSInfo{State: tls.ConnectionState{
+						PeerCertificates: []*x509.Certificate{{URIs: []*url.URL{spiffeID}}},
+					}},
+					TrustSource: principal.TrustSourceExtraClient,
+				},
+			}),
+			want:     principal.PrincipalInfo{ID: spiffeID.String(), Kind: principal.KindMTLS, TrustSource: principal.TrustSourceExtraClient},
 			wantCode: codes.OK,
 		},
 	}
