@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
@@ -164,6 +165,42 @@ type PublishReleaseOptions struct {
 	// AllowNonSemVerTag allows publishing non-SemVer image tags (such as
 	// fork tags), while still requiring a strictly valid OCI image tag.
 	AllowNonSemVerTag bool
+	// ExtraTags are additional tags (for example "strata-main" and "latest")
+	// applied to every published image after the primary tag is verified.
+	ExtraTags []string
+}
+
+func normalizeExtraTags(repo, primaryTag string, raw []string) ([]string, error) {
+	var extra []string
+	for _, entry := range raw {
+		tag := strings.TrimSpace(entry)
+		if tag == "" || tag == primaryTag || slices.Contains(extra, tag) {
+			continue
+		}
+		if err := images.CheckImageTag(repo, tag); err != nil {
+			return nil, fmt.Errorf("extra tag %q: %w", tag, err)
+		}
+		extra = append(extra, tag)
+	}
+	return extra, nil
+}
+
+func (e *Env) applyExtraTags(ctx context.Context, extraTags, refs []string) error {
+	for _, extra := range extraTags {
+		extraTagged := releaseImageRefs(e.Cfg.KODockerRepo, extra)
+		if err := images.TagPublished(ctx, extraTagged, refs); err != nil {
+			return fmt.Errorf("applying extra tag %s: %w", extra, err)
+		}
+		stale, err := images.StaleTags(ctx, extraTagged, refs)
+		if err != nil {
+			return err
+		}
+		if len(stale) > 0 {
+			return fmt.Errorf("after tagging %s, %d tag(s) do not name the pushed image:\n  %s", extra, len(stale), strings.Join(stale, "\n  "))
+		}
+		log.Infof("tagged %d image(s) with %s", len(extraTagged), extra)
+	}
+	return nil
 }
 
 func releaseImageLabels(sourceURL, revision, tag string) []string {
@@ -217,6 +254,10 @@ func (e *Env) PublishReleaseImages(ctx context.Context, w io.Writer, opts Publis
 			return fmt.Errorf("the build version: %w; set VERSION to the release tag", err)
 		}
 	}
+	extraTags, err := normalizeExtraTags(e.Cfg.KODockerRepo, tag, opts.ExtraTags)
+	if err != nil {
+		return err
+	}
 	log.Stepf("publish_release_images (%s)", tag)
 	platforms, err := images.Platforms(e.Cfg.Root, e.Cfg.KODefaultPlatforms)
 	if err != nil {
@@ -229,6 +270,19 @@ func (e *Env) PublishReleaseImages(ctx context.Context, w io.Writer, opts Publis
 			return err
 		}
 		if len(incomplete) == 0 {
+			if len(extraTags) > 0 {
+				existingRefs := make([]string, 0, len(tagged))
+				for _, ref := range tagged {
+					digest, err := images.RemoteDigest(ctx, ref)
+					if err != nil {
+						return err
+					}
+					existingRefs = append(existingRefs, ref+"@"+digest)
+				}
+				if err := e.applyExtraTags(ctx, extraTags, existingRefs); err != nil {
+					return err
+				}
+			}
 			log.Infof("%s already holds every image for %s; nothing built. Pass --overwrite to rebuild and replace them.",
 				e.Cfg.KODockerRepo, tag)
 			return nil
@@ -290,6 +344,9 @@ func (e *Env) PublishReleaseImages(ctx context.Context, w io.Writer, opts Publis
 	}
 	if len(stale) > 0 {
 		return fmt.Errorf("after publishing, %d tag(s) do not name the pushed image:\n  %s", len(stale), strings.Join(stale, "\n  "))
+	}
+	if err := e.applyExtraTags(ctx, extraTags, refs); err != nil {
+		return err
 	}
 	if _, err := fmt.Fprintf(w, "\nRelease images for %s:\n", tag); err != nil {
 		return err

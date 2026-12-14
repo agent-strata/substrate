@@ -123,6 +123,49 @@ func StaleTags(ctx context.Context, tagged, pushed []string) ([]string, error) {
 	return stale, nil
 }
 
+// TagPublished applies each target tag in tagged to the digest pushed for its
+// repository in pushed, preserving the pushed manifest or image index without
+// re-uploading blobs. pushed entries have the same form StaleTags expects
+// (repo/name:tag@sha256:... or repo/name@sha256:...).
+func TagPublished(ctx context.Context, tagged, pushed []string) error {
+	srcByRepo := make(map[string]string, len(pushed))
+	for _, ref := range pushed {
+		d, err := name.NewDigest(ref)
+		if err != nil {
+			return fmt.Errorf("%s is not a digest reference: %w", ref, err)
+		}
+		srcByRepo[d.Context().Name()] = ref
+	}
+	for _, ref := range tagged {
+		dst, err := name.NewTag(ref, name.StrictValidation)
+		if err != nil {
+			return fmt.Errorf("%s is not a valid image tag reference: %w", ref, err)
+		}
+		srcRef, ok := srcByRepo[dst.Context().Name()]
+		if !ok {
+			return fmt.Errorf("%s: nothing was pushed for it", ref)
+		}
+		src, err := name.ParseReference(srcRef)
+		if err != nil {
+			return fmt.Errorf("%s is not a valid image reference: %w", srcRef, err)
+		}
+		desc, err := remote.Get(src,
+			remote.WithContext(ctx),
+			remote.WithAuthFromKeychain(keychain),
+		)
+		if err != nil {
+			return fmt.Errorf("while fetching %s for tagging: %w", srcRef, err)
+		}
+		if err := remote.Tag(dst, desc,
+			remote.WithContext(ctx),
+			remote.WithAuthFromKeychain(keychain),
+		); err != nil {
+			return fmt.Errorf("while tagging %s as %s: %w", srcRef, ref, err)
+		}
+	}
+	return nil
+}
+
 // Platforms returns the platforms a build produces, the way ko chooses them:
 // KO_DEFAULTPLATFORMS, else defaultPlatforms from the ko config, else
 // linux/amd64. Dockerfile-built images use the same set.

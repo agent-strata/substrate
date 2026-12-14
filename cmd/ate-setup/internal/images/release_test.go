@@ -114,6 +114,30 @@ func TestStaleTags(t *testing.T) {
 	}
 }
 
+func TestTagPublished(t *testing.T) {
+	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(srv.Close)
+	repo := strings.TrimPrefix(srv.URL, "http://") + "/substrate"
+
+	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
+	arm64 := v1.Platform{OS: "linux", Architecture: "arm64"}
+	pushIndex(t, repo+"/ateapi:sha-0c24d7b6a25e", amd64, arm64)
+	digest := indexDigest(t, repo+"/ateapi:sha-0c24d7b6a25e")
+	pushed := []string{repo + "/ateapi:sha-0c24d7b6a25e@" + digest}
+
+	targets := []string{repo + "/ateapi:strata-main", repo + "/ateapi:latest"}
+	if err := TagPublished(t.Context(), targets, pushed); err != nil {
+		t.Fatalf("TagPublished() error = %v", err)
+	}
+	stale, err := StaleTags(t.Context(), targets, pushed)
+	if err != nil {
+		t.Fatalf("StaleTags() error = %v", err)
+	}
+	if len(stale) != 0 {
+		t.Errorf("StaleTags() = %v, want none", stale)
+	}
+}
+
 // indexDigest is the digest ref's tag names in the test registry.
 func indexDigest(t *testing.T, ref string) string {
 	t.Helper()

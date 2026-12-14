@@ -15,6 +15,8 @@
 package cmd
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
@@ -73,6 +75,7 @@ every platform, and a missing one fails the command.`,
 			Overwrite:         r.Bool("publish.overwrite"),
 			SourceURL:         r.String("publish.sourceURL"),
 			AllowNonSemVerTag: r.Bool("publish.allowNonSemVerTag"),
+			ExtraTags:         strings.Split(r.String("publish.extraTags"), ","),
 		}
 		return env.PublishReleaseImages(cmd.Context(), cmd.OutOrStdout(), opts)
 	},
@@ -127,6 +130,12 @@ func init() {
 		Kind: config.KindBool, Default: "false",
 		Commands: []string{publishReleaseImagesPath},
 		Usage:    "Allow publishing non-SemVer image tags (still requires a valid OCI tag)",
+	})
+	config.RegisterCommand(config.Setting{
+		Key: "publish.extraTags", Env: "ATE_PUBLISH_EXTRA_TAGS", Flag: "extra-tags",
+		Kind: config.KindString, Default: "",
+		Commands: []string{publishReleaseImagesPath},
+		Usage:    "Comma-separated additional tags to apply to the pushed images",
 	})
 	config.BindCommandFlags(publishReleaseImagesPath, publishReleaseImagesCmd.Flags())
 }

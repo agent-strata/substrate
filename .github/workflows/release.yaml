@@ -17,10 +17,13 @@
 # kubectl-ate binaries attached. A maintainer edits and publishes it; see
 # docs/dev/releasing.md.
 #
-# Images are published only from agent-substrate/substrate, to
-# ghcr.io/agent-substrate/substrate. In any other repository (a fork) the
-# images job is skipped, because GitHub bills package storage to the fork's
-# owner, and the draft is created as before.
+# Images are published from agent-substrate/substrate to
+# ghcr.io/agent-substrate/substrate on vX.Y.Z[-PRERELEASE] tags, and from
+# agent-strata/substrate to ghcr.io/agent-strata/substrate only for the
+# strata-main branch (tagged with the commit sha-<12char>, strata-main, and
+# latest). In any other repository (a fork) the images job is skipped, because
+# GitHub bills package storage to the fork's owner, and the draft is created as
+# before.
 #
 # Run manually to publish images or draft a release for an existing tag.
 # A complete image set is left unchanged unless overwrite is set; an incomplete
@@ -33,10 +36,11 @@ on:
     # the whole release tag, so ate-setup and draft-release.sh reject anything
     # that is not vMAJOR.MINOR.PATCH[-PRERELEASE] before publishing.
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+    branches: ['strata-main']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to draft a release for (e.g. v0.3.0)'
+        description: 'Existing tag to draft a release for (e.g. v0.3.0), or image tag for strata-main'
         required: true
       overwrite:
         description: 'Rebuild and replace images that already exist for the tag'
@@ -50,11 +54,15 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref == 'refs/heads/strata-main' && 'strata-main' || inputs.tag || github.ref_name }}
 jobs:
   # The only job that writes to a registry.
   images:
-    if: github.repository == 'agent-substrate/substrate' && !inputs.dry_run_images
+    if: >-
+      !inputs.dry_run_images && (
+        (github.repository == 'agent-substrate/substrate' && github.ref != 'refs/heads/strata-main') ||
+        (github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -62,17 +70,30 @@ jobs:
       packages: write
     # Read by ate-setup publish release-images.
     env:
-      VERSION: ${{ inputs.tag || github.ref_name }}
-      KO_DOCKER_REPO: ghcr.io/agent-substrate/substrate
+      KO_DOCKER_REPO: ${{ github.repository == 'agent-strata/substrate' && 'ghcr.io/agent-strata/substrate' || 'ghcr.io/agent-substrate/substrate' }}
       KO_DEFAULTPLATFORMS: linux/amd64,linux/arm64
-      # inputs.overwrite is empty on a tag push; this makes the value explicit.
+      # inputs.overwrite is empty on a push; this makes the value explicit.
       ATE_PUBLISH_OVERWRITE: ${{ inputs.overwrite == true }}
+      ATE_PUBLISH_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+      ATE_PUBLISH_ALLOW_NON_SEMVER_TAG: ${{ github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' }}
+      ATE_PUBLISH_EXTRA_TAGS: ${{ github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' && 'strata-main,latest' || '' }}
     steps:
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
-        ref: refs/tags/${{ inputs.tag || github.ref_name }}
+        ref: ${{ github.ref == 'refs/heads/strata-main' && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
         persist-credentials: false
+    - name: Resolve version
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        if [[ "${GITHUB_REF}" == "refs/heads/strata-main" ]]; then
+          version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
+        else
+          version="${INPUT_TAG:-${REF_NAME}}"
+        fi
+        echo "VERSION=${version}" >> "${GITHUB_ENV}"
     - name: Setup Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
@@ -98,6 +119,7 @@ jobs:
     # whether or not overwrite is set: without it, an incomplete set (an image
     # deleted after release) is still rebuilt in full.
     - name: Refuse to publish images for a published release
+      if: github.ref != 'refs/heads/strata-main'
       env:
         GH_TOKEN: ${{ github.token }}
       run: .github/scripts/release/refuse-published-release.sh
@@ -118,16 +140,28 @@ jobs:
         image: registry:3@sha256:ddf754342cfc8acc51a56d5d0ab6af06826461864460636d8bd5c546dab2a7b8
         ports: ['5000:5000']
     env:
-      VERSION: ${{ inputs.tag }}
       KO_DOCKER_REPO: localhost:5000/substrate
       KO_DEFAULTPLATFORMS: linux/amd64,linux/arm64
       ATE_PUBLISH_OVERWRITE: ${{ inputs.overwrite == true }}
+      ATE_PUBLISH_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+      ATE_PUBLISH_ALLOW_NON_SEMVER_TAG: ${{ github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' }}
+      ATE_PUBLISH_EXTRA_TAGS: ${{ github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' && 'strata-main,latest' || '' }}
     steps:
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
-        ref: refs/tags/${{ inputs.tag }}
+        ref: ${{ github.ref == 'refs/heads/strata-main' && github.sha || format('refs/tags/{0}', inputs.tag) }}
         persist-credentials: false
+    - name: Resolve version
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
+      run: |
+        if [[ "${GITHUB_REF}" == "refs/heads/strata-main" ]]; then
+          version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
+        else
+          version="${INPUT_TAG}"
+        fi
+        echo "VERSION=${version}" >> "${GITHUB_ENV}"
     - name: Setup Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
@@ -154,7 +188,7 @@ jobs:
     # other than agent-substrate/substrate). If images failed, no draft is
     # created, so a release cannot be published without its images. Skipped
     # in a dry run.
-    if: ${{ !cancelled() && !inputs.dry_run_images && (needs.images.result == 'success' || needs.images.result == 'skipped') }}
+    if: ${{ !cancelled() && !inputs.dry_run_images && github.ref != 'refs/heads/strata-main' && (needs.images.result == 'success' || needs.images.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Creating a release needs contents: write.

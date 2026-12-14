@@ -149,6 +149,37 @@ func TestPublishReleaseImagesAllowNonSemVerTag(t *testing.T) {
 		t.Errorf("PublishReleaseImages(AllowNonSemVerTag=true) error = %v, want nil", err)
 	}
 
+	// Extra tags are applied to already-published images without rebuilding.
+	if err := e.PublishReleaseImages(t.Context(), io.Discard, PublishReleaseOptions{
+		AllowNonSemVerTag: true,
+		ExtraTags:         []string{"strata-main", "latest", tag},
+	}); err != nil {
+		t.Fatalf("PublishReleaseImages(ExtraTags) error = %v, want nil", err)
+	}
+	for _, extra := range []string{"strata-main", "latest"} {
+		for _, ref := range releaseImageRefs(repo, tag) {
+			wantDigest, err := images.RemoteDigest(t.Context(), ref)
+			if err != nil {
+				t.Fatalf("RemoteDigest(%s): %v", ref, err)
+			}
+			extraRef := strings.TrimSuffix(ref, ":"+tag) + ":" + extra
+			gotDigest, err := images.RemoteDigest(t.Context(), extraRef)
+			if err != nil {
+				t.Fatalf("RemoteDigest(%s): %v", extraRef, err)
+			}
+			if gotDigest != wantDigest {
+				t.Errorf("%s digest = %s, want %s", extraRef, gotDigest, wantDigest)
+			}
+		}
+	}
+
+	if err := e.PublishReleaseImages(t.Context(), io.Discard, PublishReleaseOptions{
+		AllowNonSemVerTag: true,
+		ExtraTags:         []string{"-invalid"},
+	}); err == nil {
+		t.Error("PublishReleaseImages() with invalid extra tag = nil, want an error")
+	}
+
 	t.Setenv("VERSION", "strata-20261211,latest")
 	if err := e.PublishReleaseImages(t.Context(), io.Discard, PublishReleaseOptions{Overwrite: true, AllowNonSemVerTag: true}); err == nil {
 		t.Error("PublishReleaseImages(AllowNonSemVerTag=true) with comma-separated tag = nil, want an error")
