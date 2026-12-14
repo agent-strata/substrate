@@ -16,10 +16,12 @@
 # agent-strata/substrate to ghcr.io/agent-strata/substrate for the strata-main
 # branch only (via docker buildx + ko directly, with no draft GitHub Release).
 #
-# Every strata-main push tags all 11 images with:
-#   - sha-<12char> (or inputs.tag on manual workflow_dispatch)
-#   - strata-main
-#   - latest
+# Publishing runs in two phases so mutable tags never point to a mixed set of
+# commits if a build fails:
+#   1. Build and push all 11 images under the immutable sha-<12char> tag.
+#   2. Only after all 11 succeed, promote strata-main and latest via
+#      `docker buildx imagetools create` if GITHUB_SHA is still the tip of
+#      strata-main (preventing stale re-runs from rolling mutable tags back).
 name: publish-strata-images
 on:
   push:
@@ -27,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional primary image tag (defaults to sha-<12char>)'
+        description: 'Optional extra image tag (sha-<12char> is always published first)'
         required: false
         default: ''
       dry_run:
@@ -77,23 +79,17 @@ jobs:
       run: .github/scripts/release/ghcr-login.sh
     - name: Publish strata-main images
       env:
+        GH_TOKEN: ${{ github.token }}
         INPUT_TAG: ${{ inputs.tag }}
       run: |
         set -o errexit -o nounset -o pipefail
 
-        version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
+        primary_tag="sha-${GITHUB_SHA:0:12}"
+        version="${INPUT_TAG:-${primary_tag}}"
         if [[ ! "${version}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
           echo "::error::invalid image tag: ${version}"
           exit 1
         fi
-
-        tags=("${version}")
-        for extra in strata-main latest; do
-          if [[ "${extra}" != "${version}" ]]; then
-            tags+=("${extra}")
-          fi
-        done
-        tags_csv="$(IFS=,; echo "${tags[*]}")"
 
         commit_date="$(git show -s --format=%cI HEAD)"
         labels=(
@@ -115,6 +111,9 @@ jobs:
           done
         }
 
+        # Phase 1: push all 11 images under the immutable sha-<12char> tag first
+        # so mutable tags are never left pointing to a mixed set of commits if a
+        # later build or push fails.
         buildx_args=(
           --platform="${KO_DEFAULTPLATFORMS}"
           --push
@@ -122,9 +121,7 @@ jobs:
         for label in "${labels[@]}"; do
           buildx_args+=("--label=${label}")
         done
-        for tag in "${tags[@]}"; do
-          buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${tag}")
-        done
+        buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${primary_tag}")
         retry_push docker buildx build "${buildx_args[@]}" cmd/dataplane/envoy
 
         # Keep in sync with images.ReleaseComponents in
@@ -143,7 +140,7 @@ jobs:
         )
         ko_args=(
           --base-import-paths
-          "--tags=${tags_csv}"
+          "--tags=${primary_tag}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.Version=${version}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.Commit=${GITHUB_SHA}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.BuildDate=${commit_date}"
@@ -154,6 +151,35 @@ jobs:
         for pkg in "${ko_packages[@]}"; do
           retry_push hack/run-tool.sh ko build "${ko_args[@]}" "${pkg}"
         done
+
+        # Phase 2: promote extra/mutable tags only after all 11 immutable pushes
+        # succeed. Guard strata-main and latest against stale re-runs by
+        # confirming GITHUB_SHA still matches the live tip of strata-main.
+        promote_tags=()
+        if [[ -n "${INPUT_TAG}" && "${INPUT_TAG}" != "${primary_tag}" && "${INPUT_TAG}" != "strata-main" && "${INPUT_TAG}" != "latest" ]]; then
+          promote_tags+=("${INPUT_TAG}")
+        fi
+
+        strata_tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/strata-main" --jq .object.sha)"
+        if [[ -n "${strata_tip}" && "${strata_tip}" == "${GITHUB_SHA}" ]]; then
+          promote_tags+=(strata-main latest)
+        else
+          echo "::warning::Skipping strata-main and latest promotion: ${GITHUB_SHA} is not the current tip of strata-main (${strata_tip})."
+        fi
+
+        if (( ${#promote_tags[@]} > 0 )); then
+          images=(envoy-dataplane)
+          for pkg in "${ko_packages[@]}"; do
+            images+=("${pkg##*/}")
+          done
+          for img in "${images[@]}"; do
+            tag_args=()
+            for tag in "${promote_tags[@]}"; do
+              tag_args+=(-t "${KO_DOCKER_REPO}/${img}:${tag}")
+            done
+            retry_push docker buildx imagetools create "${tag_args[@]}" "${KO_DOCKER_REPO}/${img}:${primary_tag}"
+          done
+        fi
   # The same build against an ephemeral registry inside the job. Runs only when
   # started manually on strata-main with dry_run=true.
   images-dry-run:
@@ -192,23 +218,17 @@ jobs:
             http = true
     - name: Publish strata-main images
       env:
+        GH_TOKEN: ${{ github.token }}
         INPUT_TAG: ${{ inputs.tag }}
       run: |
         set -o errexit -o nounset -o pipefail
 
-        version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
+        primary_tag="sha-${GITHUB_SHA:0:12}"
+        version="${INPUT_TAG:-${primary_tag}}"
         if [[ ! "${version}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
           echo "::error::invalid image tag: ${version}"
           exit 1
         fi
-
-        tags=("${version}")
-        for extra in strata-main latest; do
-          if [[ "${extra}" != "${version}" ]]; then
-            tags+=("${extra}")
-          fi
-        done
-        tags_csv="$(IFS=,; echo "${tags[*]}")"
 
         commit_date="$(git show -s --format=%cI HEAD)"
         labels=(
@@ -217,6 +237,7 @@ jobs:
           "org.opencontainers.image.version=${version}"
         )
 
+        # Phase 1: push all 11 images under the immutable sha-<12char> tag.
         buildx_args=(
           --platform="${KO_DEFAULTPLATFORMS}"
           --push
@@ -224,9 +245,7 @@ jobs:
         for label in "${labels[@]}"; do
           buildx_args+=("--label=${label}")
         done
-        for tag in "${tags[@]}"; do
-          buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${tag}")
-        done
+        buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${primary_tag}")
         docker buildx build "${buildx_args[@]}" cmd/dataplane/envoy
 
         ko_packages=(
@@ -243,7 +262,7 @@ jobs:
         )
         ko_args=(
           --base-import-paths
-          "--tags=${tags_csv}"
+          "--tags=${primary_tag}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.Version=${version}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.Commit=${GITHUB_SHA}"
           "--ldflags=-X=go.ate.dev/substrate/internal/version.BuildDate=${commit_date}"
@@ -254,3 +273,31 @@ jobs:
         for pkg in "${ko_packages[@]}"; do
           hack/run-tool.sh ko build "${ko_args[@]}" "${pkg}"
         done
+
+        # Phase 2: promote extra/mutable tags only after all 11 immutable pushes
+        # succeed and GITHUB_SHA still matches the live tip of strata-main.
+        promote_tags=()
+        if [[ -n "${INPUT_TAG}" && "${INPUT_TAG}" != "${primary_tag}" && "${INPUT_TAG}" != "strata-main" && "${INPUT_TAG}" != "latest" ]]; then
+          promote_tags+=("${INPUT_TAG}")
+        fi
+
+        strata_tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/strata-main" --jq .object.sha)"
+        if [[ -n "${strata_tip}" && "${strata_tip}" == "${GITHUB_SHA}" ]]; then
+          promote_tags+=(strata-main latest)
+        else
+          echo "::warning::Skipping strata-main and latest promotion: ${GITHUB_SHA} is not the current tip of strata-main (${strata_tip})."
+        fi
+
+        if (( ${#promote_tags[@]} > 0 )); then
+          images=(envoy-dataplane)
+          for pkg in "${ko_packages[@]}"; do
+            images+=("${pkg##*/}")
+          done
+          for img in "${images[@]}"; do
+            tag_args=()
+            for tag in "${promote_tags[@]}"; do
+              tag_args+=(-t "${KO_DOCKER_REPO}/${img}:${tag}")
+            done
+            docker buildx imagetools create "${tag_args[@]}" "${KO_DOCKER_REPO}/${img}:${primary_tag}"
+          done
+        fi
