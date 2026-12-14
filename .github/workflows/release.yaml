@@ -12,68 +12,79 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Publishes multi-arch Agent Substrate container images from
-# agent-strata/substrate to ghcr.io/agent-strata/substrate for the strata-main
-# branch only (via docker buildx + ko directly, with no draft GitHub Release).
+# Pushing a vX.Y.Z[-PRERELEASE] tag publishes the release images and then
+# creates a DRAFT release with generated notes (.github/release.yml), with the
+# kubectl-ate binaries attached. A maintainer edits and publishes it; see
+# docs/dev/releasing.md.
 #
-# Every strata-main push tags all 11 images with:
-#   - sha-<12char> (or inputs.tag on manual workflow_dispatch)
-#   - strata-main
-#   - latest
+# Images are published only from agent-substrate/substrate, to
+# ghcr.io/agent-substrate/substrate. In any other repository (a fork) the
+# images job is skipped, because GitHub bills package storage to the fork's
+# owner, and the draft is created as before.
 #
-# Upstream SemVer tag releases and draft GitHub Releases are disabled on this
-# fork branch. Run manually with --ref strata-main and dry_run_images=true to
-# validate the build against an ephemeral registry service.
+# Run manually to publish images or draft a release for an existing tag.
+# A complete image set is left unchanged unless overwrite is set; an incomplete
+# one is rebuilt in full. Nothing is published for a tag whose release is
+# published, and only a draft gets its binaries replaced.
 name: release
 on:
   push:
-    branches: ['strata-main']
+    # Starts on tags that begin vMAJOR.MINOR.PATCH. The filter cannot express
+    # the whole release tag, so ate-setup and draft-release.sh reject anything
+    # that is not vMAJOR.MINOR.PATCH[-PRERELEASE] before publishing.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Image tag to publish for strata-main (e.g. strata-main or sha-<12char>)'
+        description: 'Existing tag to draft a release for (e.g. v0.3.0)'
         required: true
       overwrite:
-        description: 'Unused for strata-main (buildx and ko always push the requested tags)'
+        description: 'Rebuild and replace images that already exist for the tag'
         type: boolean
         default: false
       dry_run_images:
-        description: 'Build the images into a registry inside the job and discard them; no images published'
+        description: 'Build the images into a registry inside the job and discard them; no images published, no draft'
         type: boolean
         default: false
 # Each job requests the permissions it needs.
 permissions:
   contents: read
 concurrency:
-  group: release-strata-main-${{ inputs.dry_run_images && 'dry-run' || 'publish' }}
+  group: release-${{ inputs.tag || github.ref_name }}
 jobs:
   # The only job that writes to a registry.
   images:
-    if: github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' && !inputs.dry_run_images
+    if: github.repository == 'agent-substrate/substrate' && !inputs.dry_run_images
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    # Read by ate-setup publish release-images.
     env:
-      KO_DOCKER_REPO: ghcr.io/agent-strata/substrate
+      VERSION: ${{ inputs.tag || github.ref_name }}
+      KO_DOCKER_REPO: ghcr.io/agent-substrate/substrate
       KO_DEFAULTPLATFORMS: linux/amd64,linux/arm64
+      # inputs.overwrite is empty on a tag push; this makes the value explicit.
+      ATE_PUBLISH_OVERWRITE: ${{ inputs.overwrite == true }}
     steps:
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
-        ref: ${{ github.sha }}
+        ref: refs/tags/${{ inputs.tag || github.ref_name }}
         persist-credentials: false
     - name: Setup Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         go-version-file: 'go.mod'
-        # This job writes packages, so it restores no cache that another
-        # workflow could have written.
+        # These jobs can write packages or releases, so they restore no cache
+        # that another workflow could have written.
         cache: false
     # ko cross-compiles Go for arm64, and the envoy-dataplane Dockerfile
-    # cross-compiles its Rust module, so the job needs no QEMU. BuildKit is
-    # pinned by digest because it builds published images with the ghcr.io login.
+    # cross-compiles its Rust module, so the job needs no QEMU. buildx builds
+    # envoy-dataplane for both platforms. ko, buildx, and ate-setup's registry
+    # checks read the credentials docker login stores. BuildKit is pinned by
+    # digest because it builds a published image with the ghcr.io login.
     - name: Set up buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
@@ -82,89 +93,23 @@ jobs:
       env:
         TOKEN: ${{ github.token }}
       run: .github/scripts/release/ghcr-login.sh
-    - name: Publish strata-main images
+    # Publishing replaces the digests that operators of a published release
+    # install by tag, so nothing is published once the release is. This runs
+    # whether or not overwrite is set: without it, an incomplete set (an image
+    # deleted after release) is still rebuilt in full.
+    - name: Refuse to publish images for a published release
       env:
-        INPUT_TAG: ${{ inputs.tag }}
-      run: |
-        set -o errexit -o nounset -o pipefail
-
-        version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
-        if [[ ! "${version}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
-          echo "::error::invalid image tag: ${version}"
-          exit 1
-        fi
-
-        tags=("${version}")
-        for extra in strata-main latest; do
-          if [[ "${extra}" != "${version}" ]]; then
-            tags+=("${extra}")
-          fi
-        done
-        tags_csv="$(IFS=,; echo "${tags[*]}")"
-
-        commit_date="$(git show -s --format=%cI HEAD)"
-        labels=(
-          "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
-          "org.opencontainers.image.revision=${GITHUB_SHA}"
-          "org.opencontainers.image.version=${version}"
-        )
-
-        # Retry transient failures (10s, 20s): ghcr.io can briefly deny pushes
-        # to a package it has just created.
-        retry_push() {
-          local attempt=1
-          until "$@"; do
-            if (( attempt >= 3 )); then
-              return 1
-            fi
-            sleep $(( attempt * 10 ))
-            attempt=$(( attempt + 1 ))
-          done
-        }
-
-        buildx_args=(
-          --platform="${KO_DEFAULTPLATFORMS}"
-          --push
-        )
-        for label in "${labels[@]}"; do
-          buildx_args+=("--label=${label}")
-        done
-        for tag in "${tags[@]}"; do
-          buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${tag}")
-        done
-        retry_push docker buildx build "${buildx_args[@]}" cmd/dataplane/envoy
-
-        # Keep in sync with images.ReleaseComponents in
-        # cmd/ate-setup/internal/images/images.go.
-        ko_packages=(
-          ./cmd/ate-idp-server
-          ./cmd/ateapi
-          ./cmd/atecontroller
-          ./cmd/atelet
-          ./cmd/atenet
-          ./cmd/ateworker-gvisor
-          ./cmd/ateworker-microvm
-          ./cmd/credential-provider/kubernetes-secrets
-          ./cmd/objectstore-plugin
-          ./cmd/podcertcontroller
-        )
-        ko_args=(
-          --base-import-paths
-          "--tags=${tags_csv}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.Version=${version}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.Commit=${GITHUB_SHA}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.BuildDate=${commit_date}"
-        )
-        for label in "${labels[@]}"; do
-          ko_args+=("--image-label=${label}")
-        done
-        for pkg in "${ko_packages[@]}"; do
-          retry_push hack/run-tool.sh ko build "${ko_args[@]}" "${pkg}"
-        done
-  # The same build against an ephemeral registry inside the job. Runs only when
-  # started manually on strata-main with dry_run_images=true.
+        GH_TOKEN: ${{ github.token }}
+      run: .github/scripts/release/refuse-published-release.sh
+    # Builds nothing if every image already exists for the tag, unless overwrite
+    # is set, and after pushing checks that every tag names the pushed image on
+    # every platform.
+    - name: Publish images
+      run: go run ./cmd/ate-setup publish release-images
+  # The same build and checks against a registry that exists only for the
+  # duration of this job. Runs only when started manually with dry_run_images.
   images-dry-run:
-    if: github.repository == 'agent-strata/substrate' && github.ref == 'refs/heads/strata-main' && inputs.dry_run_images
+    if: inputs.dry_run_images
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -173,18 +118,22 @@ jobs:
         image: registry:3@sha256:ddf754342cfc8acc51a56d5d0ab6af06826461864460636d8bd5c546dab2a7b8
         ports: ['5000:5000']
     env:
+      VERSION: ${{ inputs.tag }}
       KO_DOCKER_REPO: localhost:5000/substrate
       KO_DEFAULTPLATFORMS: linux/amd64,linux/arm64
+      ATE_PUBLISH_OVERWRITE: ${{ inputs.overwrite == true }}
     steps:
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
-        ref: ${{ github.sha }}
+        ref: refs/tags/${{ inputs.tag }}
         persist-credentials: false
     - name: Setup Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         go-version-file: 'go.mod'
+        # These jobs can write packages or releases, so they restore no cache
+        # that another workflow could have written.
         cache: false
     # The same BuildKit as the images job. Host networking and plain HTTP let
     # buildx push to the registry service.
@@ -197,67 +146,56 @@ jobs:
         buildkitd-config-inline: |
           [registry."localhost:5000"]
             http = true
-    - name: Publish strata-main images
+    - name: Publish images
+      run: go run ./cmd/ate-setup publish release-images
+  draft:
+    needs: images
+    # Runs after images succeeded, or when images was skipped (any repository
+    # other than agent-substrate/substrate). If images failed, no draft is
+    # created, so a release cannot be published without its images. Skipped
+    # in a dry run.
+    if: ${{ !cancelled() && !inputs.dry_run_images && (needs.images.result == 'success' || needs.images.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Creating a release needs contents: write.
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        # Check out the tag being released, as the images job does. A manual
+        # run otherwise checks out the branch it was started on.
+        ref: refs/tags/${{ inputs.tag || github.ref_name }}
+        # The committer list is read from local history back to the
+        # previous release tag.
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: 'go.mod'
+        # These jobs can write packages or releases, so they restore no cache
+        # that another workflow could have written.
+        cache: false
+    # Built before the draft exists, so a build failure leaves no draft, as an
+    # images failure does. A fork attaches no binaries, so it builds none.
+    - name: Build kubectl-ate
+      if: github.repository == 'agent-substrate/substrate'
       env:
-        INPUT_TAG: ${{ inputs.tag }}
-      run: |
-        set -o errexit -o nounset -o pipefail
-
-        version="${INPUT_TAG:-sha-${GITHUB_SHA:0:12}}"
-        if [[ ! "${version}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
-          echo "::error::invalid image tag: ${version}"
-          exit 1
-        fi
-
-        tags=("${version}")
-        for extra in strata-main latest; do
-          if [[ "${extra}" != "${version}" ]]; then
-            tags+=("${extra}")
-          fi
-        done
-        tags_csv="$(IFS=,; echo "${tags[*]}")"
-
-        commit_date="$(git show -s --format=%cI HEAD)"
-        labels=(
-          "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
-          "org.opencontainers.image.revision=${GITHUB_SHA}"
-          "org.opencontainers.image.version=${version}"
-        )
-
-        buildx_args=(
-          --platform="${KO_DEFAULTPLATFORMS}"
-          --push
-        )
-        for label in "${labels[@]}"; do
-          buildx_args+=("--label=${label}")
-        done
-        for tag in "${tags[@]}"; do
-          buildx_args+=(-t "${KO_DOCKER_REPO}/envoy-dataplane:${tag}")
-        done
-        docker buildx build "${buildx_args[@]}" cmd/dataplane/envoy
-
-        ko_packages=(
-          ./cmd/ate-idp-server
-          ./cmd/ateapi
-          ./cmd/atecontroller
-          ./cmd/atelet
-          ./cmd/atenet
-          ./cmd/ateworker-gvisor
-          ./cmd/ateworker-microvm
-          ./cmd/credential-provider/kubernetes-secrets
-          ./cmd/objectstore-plugin
-          ./cmd/podcertcontroller
-        )
-        ko_args=(
-          --base-import-paths
-          "--tags=${tags_csv}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.Version=${version}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.Commit=${GITHUB_SHA}"
-          "--ldflags=-X=go.ate.dev/substrate/internal/version.BuildDate=${commit_date}"
-        )
-        for label in "${labels[@]}"; do
-          ko_args+=("--image-label=${label}")
-        done
-        for pkg in "${ko_packages[@]}"; do
-          hack/run-tool.sh ko build "${ko_args[@]}" "${pkg}"
-        done
+        VERSION: ${{ inputs.tag || github.ref_name }}
+      run: go run ./cmd/ate-setup publish release-binaries --out bin/release
+    - name: Draft release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag || github.ref_name }}
+      run: hack/release/draft-release.sh "${TAG}"
+    # Only agent-substrate/substrate attaches binaries; a fork's draft gets
+    # none. Assets are replaced only while the release is a draft, so a rerun
+    # never changes the files of a published release.
+    - name: Attach kubectl-ate
+      if: github.repository == 'agent-substrate/substrate'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag || github.ref_name }}
+      run: .github/scripts/release/attach-binaries.sh bin/release
